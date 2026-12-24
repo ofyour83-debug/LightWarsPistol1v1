@@ -43,7 +43,6 @@ class MainActivity : AppCompatActivity() {
     private var cameraControl: CameraControl? = null
     private var isTorchOn = false
 
-    // Network (1v1 Wi-Fi / Hotspot Multiplayer)
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
@@ -53,7 +52,6 @@ class MainActivity : AppCompatActivity() {
     private val serviceType = "_lightwars._tcp."
     private val serviceName = "LightWarsPistolRoom"
 
-    // Game State
     private var isHost = false
     private var isGameRunning = false
     private var myHealth = 100
@@ -63,7 +61,6 @@ class MainActivity : AppCompatActivity() {
     private var isReloading = false
     private var lastShotTime = 0L
 
-    // Bright Torch Detection State
     @Volatile private var detectedLightX = -1f
     @Volatile private var detectedLightY = -1f
     @Volatile private var detectedLightRadius = 0f
@@ -117,7 +114,6 @@ class MainActivity : AppCompatActivity() {
         }
         rootLayout.addView(gameOverlay)
 
-        // Lobby UI (1v1 Hotspot / Wi-Fi Setup)
         lobbyLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -231,7 +227,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Detects bright flashlight spot in camera frame
     private fun analyzeFrameForFlashlight(image: ImageProxy) {
         val yPlane = image.planes[0]
         val buffer = yPlane.buffer
@@ -244,7 +239,6 @@ class MainActivity : AppCompatActivity() {
         var sumY = 0L
         var brightCount = 0
 
-        // Sample every 4th pixel for 60 FPS speed
         for (y in 0 until height step 4) {
             for (x in 0 until width step 4) {
                 val idx = y * rowStride + x * pixelStride
@@ -262,7 +256,6 @@ class MainActivity : AppCompatActivity() {
         if (brightCount in 3..600) {
             val normX = (sumX.toFloat() / brightCount) / width.toFloat()
             val normY = (sumY.toFloat() / brightCount) / height.toFloat()
-            // Portrait camera rotation mapping (90 deg)
             detectedLightX = 1f - normY
             detectedLightY = normX
             detectedLightRadius = (brightCount * 1.5f).coerceIn(35f, 140f)
@@ -275,7 +268,6 @@ class MainActivity : AppCompatActivity() {
         mainHandler.post { gameOverlay.invalidate() }
     }
 
-    // Host creates server socket and advertises via NSD
     private fun startHost() {
         isHost = true
         statusText.text = "Room ban gaya! Dost ke join karne ka intezar..."
@@ -374,7 +366,6 @@ class MainActivity : AppCompatActivity() {
                 msg.startsWith("HIT:") -> {
                     val dmg = msg.removePrefix("HIT:").toIntOrNull() ?: 25
                     myHealth = (myHealth - dmg).coerceAtLeast(0)
-                    vibratePhone(180)
                     toneGen?.startTone(ToneGenerator.TONE_PROP_NACK, 150)
                     gameOverlay.triggerDamageFlash()
                     if (myHealth <= 0 && isGameRunning) {
@@ -428,11 +419,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         ammo--
-        vibratePhone(45)
         toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 80)
         gameOverlay.triggerMuzzleFlash()
 
-        // Check if center crosshair aims at opponent's bright flashlight
         val w = gameOverlay.width.toFloat()
         val h = gameOverlay.height.toFloat()
         val cx = w / 2f
@@ -470,18 +459,6 @@ class MainActivity : AppCompatActivity() {
         }, 1200)
     }
 
-    private fun vibratePhone(ms: Long) {
-        try {
-            val vib = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vib.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
-            } else {
-                @Suppress("DEPRECATION")
-                vib.vibrate(ms)
-            }
-        } catch (_: Exception) {}
-    }
-
     override fun onDestroy() {
         super.onDestroy()
         setTorch(false)
@@ -490,7 +467,6 @@ class MainActivity : AppCompatActivity() {
         try { clientSocket?.close() } catch (_: Exception) {}
     }
 
-    // Custom 3D-Perspective FPS Pistol & Tactical HUD View
     inner class GameOverlayView(context: Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val pistolBitmap: Bitmap? = BitmapFactory.decodeResource(resources, R.drawable.pistol)
@@ -533,7 +509,6 @@ class MainActivity : AppCompatActivity() {
             val cx = w / 2f
             val cy = h / 2f
 
-            // 1. Enemy Flashlight Lock-On Ring
             if (isEnemyTorchVisible && isGameRunning) {
                 val lx = detectedLightX * w
                 val ly = detectedLightY * h
@@ -543,7 +518,6 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawCircle(lx, ly, detectedLightRadius + 20f, paint)
             }
 
-            // 2. Center Tactical Crosshair
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 4f
             paint.color = if (isEnemyTorchVisible) Color.RED else Color.CYAN
@@ -553,7 +527,6 @@ class MainActivity : AppCompatActivity() {
             canvas.drawLine(cx, cy - 65f, cx, cy - 22f, paint)
             canvas.drawLine(cx, cy + 22f, cx, cy + 65f, paint)
 
-            // 3. Hit Marker X
             if (hitMarkerAlpha > 0) {
                 paint.color = Color.argb(hitMarkerAlpha, 255, 50, 50)
                 paint.strokeWidth = 7f
@@ -563,7 +536,6 @@ class MainActivity : AppCompatActivity() {
                 postInvalidateDelayed(16)
             }
 
-            // 4. First-Person 3D-Angled Pistol + Muzzle Flash
             val bobY = if (isGameRunning) (sin(System.currentTimeMillis() / 180.0) * 6.0).toFloat() else 0f
             val gunW = w * 0.62f
             val gunH = gunW * 0.85f
@@ -587,12 +559,10 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawBitmap(bmp, null, destRect, null)
             }
 
-            // 5. Health Bars (Top HUD)
             paint.style = Paint.Style.FILL
             paint.color = Color.parseColor("#88000000")
             canvas.drawRect(30f, 40f, w - 30f, 145f, paint)
 
-            // My HP
             paint.color = Color.GREEN
             canvas.drawRect(50f, 75f, 50f + (w * 0.38f) * (myHealth / 100f), 105f, paint)
             paint.color = Color.WHITE
@@ -600,19 +570,16 @@ class MainActivity : AppCompatActivity() {
             paint.typeface = Typeface.DEFAULT_BOLD
             canvas.drawText("YOU: $myHealth HP", 50f, 68f, paint)
 
-            // Enemy HP
             paint.color = Color.RED
             val enemyBarW = (w * 0.38f) * (enemyHealth / 100f)
             canvas.drawRect(w - 50f - enemyBarW, 75f, w - 50f, 105f, paint)
             canvas.drawText("ENEMY: $enemyHealth HP", w - 50f - (w * 0.38f), 68f, paint)
 
-            // 6. Ammo & Reload Status
             paint.color = Color.YELLOW
             paint.textSize = 36f
             val ammoLabel = if (isReloading) "RELOADING..." else "AMMO: $ammo / $maxAmmo"
             canvas.drawText(ammoLabel, 45f, h - 220f, paint)
 
-            // 7. FIRE & RELOAD Buttons
             fireBtnRect.set(40f, h - 190f, 260f, h - 40f)
             paint.color = Color.argb(210, 220, 30, 30)
             canvas.drawRoundRect(fireBtnRect, 30f, 30f, paint)
@@ -627,7 +594,6 @@ class MainActivity : AppCompatActivity() {
             paint.textSize = 28f
             canvas.drawText("RELOAD", reloadBtnRect.centerX() - 55f, reloadBtnRect.centerY() + 10f, paint)
 
-            // 8. Red Damage Flash when shot
             if (damageFlashAlpha > 0) {
                 paint.color = Color.argb(damageFlashAlpha, 255, 0, 0)
                 canvas.drawRect(0f, 0f, w, h, paint)
@@ -635,7 +601,6 @@ class MainActivity : AppCompatActivity() {
                 postInvalidateDelayed(16)
             }
 
-            // 9. Victory / Defeat Screen + Rematch
             endBannerText?.let { banner ->
                 paint.color = Color.argb(215, 10, 15, 25)
                 canvas.drawRect(0f, 0f, w, h, paint)
