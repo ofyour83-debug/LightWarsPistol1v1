@@ -4,22 +4,27 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.*
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
-import android.media.AudioManager
-import android.media.ToneGenerator
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.*
 import android.util.TypedValue
 import android.view.*
 import android.widget.*
+import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseDetector
+import com.google.mlkit.vision.pose.PoseLandmark
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.PrintWriter
@@ -28,8 +33,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import kotlin.math.hypot
-import kotlin.math.sin
+import kotlin.math.*
+import kotlin.random.Random
 
 class MainActivity : AppCompatActivity() {
 
@@ -41,7 +46,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var cameraExecutor: ExecutorService
     private var cameraControl: CameraControl? = null
-    private var isTorchOn = false
+    private lateinit var poseDetector: PoseDetector
 
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
@@ -54,27 +59,43 @@ class MainActivity : AppCompatActivity() {
 
     private var isHost = false
     private var isGameRunning = false
+    private var isRespawning = false
+    private var respawnCountdown = 0
+
+    // 15 Rounds Win Match System
+    private var myRoundsWon = 0
+    private var enemyRoundsWon = 0
+    private val targetRoundsToWin = 15
+
     private var myHealth = 100
     private var enemyHealth = 100
-    private var ammo = 12
-    private val maxAmmo = 12
+    private var ammo = 15
+    private val maxAmmo = 15
     private var isReloading = false
     private var lastShotTime = 0L
 
-    @Volatile private var detectedLightX = -1f
-    @Volatile private var detectedLightY = -1f
-    @Volatile private var detectedLightRadius = 0f
-    @Volatile private var isEnemyTorchVisible = false
+    // Silent AR Human Tracking + Single Match-Start Lock Animation
+    @Volatile private var isEnemyTracked = false
+    @Volatile private var hasShownMatchStartLock = false
+    @Volatile private var lostFrameCount = 0
+    private var smoothLeft = 0.35f
+    private var smoothTop = 0.15f
+    private var smoothRight = 0.65f
+    private var smoothBottom = 0.90f
+    private var smoothHeadX = 0.5f
+    private var smoothHeadY = 0.25f
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var toneGen: ToneGenerator? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        try {
-            toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 95)
-        } catch (_: Exception) {}
+        hideSystemBars()
+
+        val options = PoseDetectorOptions.Builder()
+            .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
+            .build()
+        poseDetector = PoseDetection.getClient(options)
 
         cameraExecutor = Executors.newSingleThreadExecutor()
         setupUI()
@@ -84,6 +105,15 @@ class MainActivity : AppCompatActivity() {
         } else {
             startCamera()
         }
+    }
+
+    private fun hideSystemBars() {
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_FULLSCREEN
+            or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        )
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -117,8 +147,8 @@ class MainActivity : AppCompatActivity() {
         lobbyLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#CC0A0F1A"))
-            setPadding(48, 48, 48, 48)
+            setBackgroundColor(Color.parseColor("#D9080C14"))
+            setPadding(48, 24, 48, 24)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -126,24 +156,29 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "LIGHT WARS\nPISTOL 1v1"
+            text = "LIGHT WARS AR — 1v1"
             setTextColor(Color.CYAN)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, 10)
         }
 
         val instructions = TextView(this).apply {
-            text = "1. Ek dost Hotspot on kare, doosra connect kare.\n2. Apne phone ki torch samne wale ke phone ki taraf rakhein.\n3. Scope se dost ki flashlight par aim karke FIRE dabayein!"
+            text = "1. Ek dost Hotspot on kare, doosra connect kare.\n2. Match start par 1 baar Full-Body Lock Circle ban kar gayab hogi.\n3. First to 15 Rounds Wins | 3s Respawn | Head = 16 HP, Body = 9 HP!"
             setTextColor(Color.LTGRAY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 36)
+            setPadding(0, 0, 0, 20)
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
         }
 
         val hostBtn = Button(this).apply {
-            text = "CREATE 1v1 ROOM (HOST)"
+            text = "CREATE ROOM (HOST)"
             setBackgroundColor(Color.parseColor("#00BFA5"))
             setTextColor(Color.BLACK)
             typeface = Typeface.DEFAULT_BOLD
@@ -151,30 +186,32 @@ class MainActivity : AppCompatActivity() {
         }
 
         val spacer = Space(this).apply {
-            layoutParams = LinearLayout.LayoutParams(1, 24)
+            layoutParams = LinearLayout.LayoutParams(32, 1)
         }
 
         val joinBtn = Button(this).apply {
-            text = "JOIN 1v1 ROOM (PLAYER 2)"
+            text = "JOIN ROOM (PLAYER 2)"
             setBackgroundColor(Color.parseColor("#FF6D00"))
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
             setOnClickListener { startClientDiscovery() }
         }
 
+        btnRow.addView(hostBtn)
+        btnRow.addView(spacer)
+        btnRow.addView(joinBtn)
+
         statusText = TextView(this).apply {
             text = "Ready to connect..."
             setTextColor(Color.YELLOW)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
-            setPadding(0, 32, 0, 0)
+            setPadding(0, 18, 0, 0)
         }
 
         lobbyLayout.addView(title)
         lobbyLayout.addView(instructions)
-        lobbyLayout.addView(hostBtn)
-        lobbyLayout.addView(spacer)
-        lobbyLayout.addView(joinBtn)
+        lobbyLayout.addView(btnRow)
         lobbyLayout.addView(statusText)
 
         rootLayout.addView(lobbyLayout)
@@ -194,7 +231,7 @@ class MainActivity : AppCompatActivity() {
                 .build()
                 .also {
                     it.setAnalyzer(cameraExecutor) { imageProxy ->
-                        analyzeFrameForFlashlight(imageProxy)
+                        detectHumanPose(imageProxy)
                     }
                 }
 
@@ -203,69 +240,216 @@ class MainActivity : AppCompatActivity() {
                 cameraProvider.unbindAll()
                 val camera = cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageAnalyzer)
                 cameraControl = camera.cameraControl
+                cameraControl?.enableTorch(false)
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun setTorch(enable: Boolean) {
-        isTorchOn = enable
-        try {
-            cameraControl?.enableTorch(enable)
-        } catch (_: Exception) {
-            try {
-                val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                for (id in cm.cameraIdList) {
-                    val chars = cm.getCameraCharacteristics(id)
-                    if (chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) {
-                        cm.setTorchMode(id, enable)
-                        break
-                    }
-                }
-            } catch (_: Exception) {}
+    @OptIn(ExperimentalGetImage::class)
+    private fun detectHumanPose(imageProxy: ImageProxy) {
+        val mediaImage = imageProxy.image
+        if (mediaImage == null) {
+            imageProxy.close()
+            return
         }
-    }
 
-    private fun analyzeFrameForFlashlight(image: ImageProxy) {
-        val yPlane = image.planes[0]
-        val buffer = yPlane.buffer
-        val rowStride = yPlane.rowStride
-        val pixelStride = yPlane.pixelStride
-        val width = image.width
-        val height = image.height
+        val rot = imageProxy.imageInfo.rotationDegrees
+        val inputImage = InputImage.fromMediaImage(mediaImage, rot)
 
-        var sumX = 0L
-        var sumY = 0L
-        var brightCount = 0
+        val imgW = if (rot == 90 || rot == 270) mediaImage.height.toFloat() else mediaImage.width.toFloat()
+        val imgH = if (rot == 90 || rot == 270) mediaImage.width.toFloat() else mediaImage.height.toFloat()
 
-        for (y in 0 until height step 4) {
-            for (x in 0 until width step 4) {
-                val idx = y * rowStride + x * pixelStride
-                if (idx < buffer.limit()) {
-                    val luma = buffer.get(idx).toInt() and 0xFF
-                    if (luma >= 245) {
-                        sumX += x
-                        sumY += y
-                        brightCount++
+        poseDetector.process(inputImage)
+            .addOnSuccessListener { pose ->
+                val nose = pose.getPoseLandmark(PoseLandmark.NOSE)
+                val leftShoulder = pose.getPoseLandmark(PoseLandmark.LEFT_SHOULDER)
+                val rightShoulder = pose.getPoseLandmark(PoseLandmark.RIGHT_SHOULDER)
+
+                val hasValidHuman = (nose != null && nose.inFrameLikelihood > 0.72f) &&
+                    ((leftShoulder != null && leftShoulder.inFrameLikelihood > 0.62f) ||
+                     (rightShoulder != null && rightShoulder.inFrameLikelihood > 0.62f))
+
+                if (hasValidHuman && imgW > 0 && imgH > 0) {
+                    var minX = Float.MAX_VALUE
+                    var minY = Float.MAX_VALUE
+                    var maxX = Float.MIN_VALUE
+                    var maxY = Float.MIN_VALUE
+
+                    for (lm in pose.allPoseLandmarks) {
+                        if (lm.inFrameLikelihood > 0.55f) {
+                            minX = min(minX, lm.position.x)
+                            minY = min(minY, lm.position.y)
+                            maxX = max(maxX, lm.position.x)
+                            maxY = max(maxY, lm.position.y)
+                        }
+                    }
+
+                    if (minX < maxX && minY < maxY) {
+                        val rawLeft = ((minX - 35f) / imgW).coerceIn(0f, 1f)
+                        val rawTop = ((minY - 75f) / imgH).coerceIn(0f, 1f)
+                        val rawRight = ((maxX + 35f) / imgW).coerceIn(0f, 1f)
+                        val rawBottom = ((maxY + 45f) / imgH).coerceIn(0f, 1f)
+                        val rawHeadX = (nose!!.position.x / imgW).coerceIn(0f, 1f)
+                        val rawHeadY = (nose.position.y / imgH).coerceIn(0f, 1f)
+
+                        if (!isEnemyTracked) {
+                            smoothLeft = rawLeft
+                            smoothTop = rawTop
+                            smoothRight = rawRight
+                            smoothBottom = rawBottom
+                            smoothHeadX = rawHeadX
+                            smoothHeadY = rawHeadY
+                            isEnemyTracked = true
+
+                            // Trigger ONLY ONCE at the start of the match, then never again
+                            if (isGameRunning && !hasShownMatchStartLock) {
+                                hasShownMatchStartLock = true
+                                mainHandler.post {
+                                    gameOverlay.triggerMatchStartLockPulse()
+                                    playLockBeepSound()
+                                }
+                            }
+                        } else {
+                            val alpha = 0.28f
+                            smoothLeft += (rawLeft - smoothLeft) * alpha
+                            smoothTop += (rawTop - smoothTop) * alpha
+                            smoothRight += (rawRight - smoothRight) * alpha
+                            smoothBottom += (rawBottom - smoothBottom) * alpha
+                            smoothHeadX += (rawHeadX - smoothHeadX) * alpha
+                            smoothHeadY += (rawHeadY - smoothHeadY) * alpha
+                        }
+                        lostFrameCount = 0
+                    }
+                } else {
+                    lostFrameCount++
+                    if (lostFrameCount > 8) {
+                        isEnemyTracked = false
                     }
                 }
             }
-        }
+            .addOnFailureListener {
+                lostFrameCount++
+                if (lostFrameCount > 8) isEnemyTracked = false
+            }
+            .addOnCompleteListener {
+                imageProxy.close()
+                mainHandler.post { gameOverlay.invalidate() }
+            }
+    }
 
-        if (brightCount in 3..600) {
-            val normX = (sumX.toFloat() / brightCount) / width.toFloat()
-            val normY = (sumY.toFloat() / brightCount) / height.toFloat()
-            detectedLightX = 1f - normY
-            detectedLightY = normX
-            detectedLightRadius = (brightCount * 1.5f).coerceIn(35f, 140f)
-            isEnemyTorchVisible = true
-        } else {
-            isEnemyTorchVisible = false
-        }
+    private fun playLockBeepSound() {
+        Thread {
+            try {
+                val sampleRate = 22050
+                val numSamples = (sampleRate * 0.09).toInt()
+                val buffer = ShortArray(numSamples)
+                for (i in 0 until numSamples) {
+                    val t = i.toDouble() / sampleRate
+                    val freq = if (t < 0.045) 1100.0 else 1550.0
+                    val env = exp(-t * 25.0)
+                    buffer[i] = (sin(2.0 * PI * freq * t) * env * 22000.0).toInt().toShort()
+                }
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(buffer.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(buffer, 0, buffer.size)
+                track.play()
+                Thread.sleep(110)
+                track.release()
+            } catch (_: Exception) {}
+        }.start()
+    }
 
-        image.close()
-        mainHandler.post { gameOverlay.invalidate() }
+    private fun playRealGunshotSound() {
+        Thread {
+            try {
+                val sampleRate = 22050
+                val numSamples = (sampleRate * 0.18).toInt()
+                val buffer = ShortArray(numSamples)
+                for (i in 0 until numSamples) {
+                    val t = i.toDouble() / sampleRate
+                    val envelope = exp(-t * 28.0)
+                    val punch = sin(2.0 * PI * (145.0 * exp(-t * 16.0)) * t) * 0.72
+                    val crack = (Random.nextDouble() * 2.0 - 1.0) * 0.88
+                    val sample = ((punch + crack) * envelope * 32767.0).toInt().coerceIn(-32767, 32767)
+                    buffer[i] = sample.toShort()
+                }
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(buffer.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(buffer, 0, buffer.size)
+                track.play()
+                Thread.sleep(210)
+                track.release()
+            } catch (_: Exception) {}
+        }.start()
+    }
+
+    private fun playReloadSound() {
+        Thread {
+            try {
+                val sampleRate = 22050
+                val numSamples = (sampleRate * 0.12).toInt()
+                val buffer = ShortArray(numSamples)
+                for (i in 0 until numSamples) {
+                    val t = i.toDouble() / sampleRate
+                    val click1 = if (t < 0.03) sin(2.0 * PI * 950.0 * t) * exp(-t * 60.0) else 0.0
+                    val click2 = if (t > 0.06) sin(2.0 * PI * 1350.0 * (t - 0.06)) * exp(-(t - 0.06) * 60.0) else 0.0
+                    buffer[i] = ((click1 + click2) * 28000.0).toInt().coerceIn(-32767, 32767).toShort()
+                }
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(buffer.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(buffer, 0, buffer.size)
+                track.play()
+                Thread.sleep(150)
+                track.release()
+            } catch (_: Exception) {}
+        }.start()
     }
 
     private fun startHost() {
@@ -303,340 +487,4 @@ class MainActivity : AppCompatActivity() {
     private fun startClientDiscovery() {
         isHost = false
         statusText.text = "Dost ka room dhoond rahe hain..."
-        nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
-        discoveryListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) {}
-            override fun onServiceFound(service: NsdServiceInfo) {
-                if (service.serviceType.contains("_lightwars")) {
-                    nsdManager?.resolveService(service, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(info: NsdServiceInfo, code: Int) {}
-                        override fun onServiceResolved(info: NsdServiceInfo) {
-                            connectToHost(info.host, info.port)
-                        }
-                    })
-                }
-            }
-            override fun onServiceLost(service: NsdServiceInfo) {}
-            override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStartDiscoveryFailed(serviceType: String, code: Int) {}
-            override fun onStopDiscoveryFailed(serviceType: String, code: Int) {}
-        }
-        nsdManager?.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-    }
-
-    private fun connectToHost(host: InetAddress, port: Int) {
-        Thread {
-            try {
-                val socket = Socket(host, port)
-                setupConnectedSocket(socket)
-            } catch (e: Exception) {
-                mainHandler.post { statusText.text = "Connect failed: ${e.message}" }
-            }
-        }.start()
-    }
-
-    private fun setupConnectedSocket(socket: Socket) {
-        clientSocket = socket
-        outWriter = PrintWriter(socket.getOutputStream(), true)
-        val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-
-        mainHandler.post { startMatch() }
-
-        Thread {
-            try {
-                while (true) {
-                    val msg = reader.readLine() ?: break
-                    handleNetworkMessage(msg)
-                }
-            } catch (_: Exception) {}
-        }.start()
-    }
-
-    private fun sendNet(msg: String) {
-        Thread {
-            try {
-                outWriter?.println(msg)
-            } catch (_: Exception) {}
-        }.start()
-    }
-
-    private fun handleNetworkMessage(msg: String) {
-        mainHandler.post {
-            when {
-                msg.startsWith("HIT:") -> {
-                    val dmg = msg.removePrefix("HIT:").toIntOrNull() ?: 25
-                    myHealth = (myHealth - dmg).coerceAtLeast(0)
-                    toneGen?.startTone(ToneGenerator.TONE_PROP_NACK, 150)
-                    gameOverlay.triggerDamageFlash()
-                    if (myHealth <= 0 && isGameRunning) {
-                        isGameRunning = false
-                        setTorch(false)
-                        sendNet("DEAD")
-                        gameOverlay.showEndResult("YOU LOST!")
-                    }
-                }
-                msg == "DEAD" -> {
-                    if (isGameRunning) {
-                        isGameRunning = false
-                        setTorch(false)
-                        gameOverlay.showEndResult("VICTORY! 1v1 WON")
-                    }
-                }
-                msg == "REMATCH" -> {
-                    resetMatchStats()
-                }
-            }
-            gameOverlay.invalidate()
-        }
-    }
-
-    private fun startMatch() {
-        lobbyLayout.visibility = View.GONE
-        gameOverlay.visibility = View.VISIBLE
-        resetMatchStats()
-    }
-
-    private fun resetMatchStats() {
-        myHealth = 100
-        enemyHealth = 100
-        ammo = maxAmmo
-        isReloading = false
-        isGameRunning = true
-        gameOverlay.endBannerText = null
-        setTorch(true)
-        gameOverlay.invalidate()
-    }
-
-    private fun firePistol() {
-        if (!isGameRunning || isReloading) return
-        val now = System.currentTimeMillis()
-        if (now - lastShotTime < 220) return
-        lastShotTime = now
-
-        if (ammo <= 0) {
-            reloadPistol()
-            return
-        }
-
-        ammo--
-        toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 80)
-        gameOverlay.triggerMuzzleFlash()
-
-        val w = gameOverlay.width.toFloat()
-        val h = gameOverlay.height.toFloat()
-        val cx = w / 2f
-        val cy = h / 2f
-
-        if (isEnemyTorchVisible && w > 0 && h > 0) {
-            val lx = detectedLightX * w
-            val ly = detectedLightY * h
-            val dist = hypot(cx - lx, cy - ly)
-            val hitThreshold = detectedLightRadius + 95f
-            if (dist <= hitThreshold) {
-                val dmg = 25
-                enemyHealth = (enemyHealth - dmg).coerceAtLeast(0)
-                sendNet("HIT:$dmg")
-                gameOverlay.triggerHitMarker()
-                toneGen?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 120)
-            }
-        }
-
-        if (ammo == 0) {
-            reloadPistol()
-        }
-        gameOverlay.invalidate()
-    }
-
-    private fun reloadPistol() {
-        if (isReloading) return
-        isReloading = true
-        gameOverlay.invalidate()
-        mainHandler.postDelayed({
-            ammo = maxAmmo
-            isReloading = false
-            toneGen?.startTone(ToneGenerator.TONE_PROP_ACK, 100)
-            gameOverlay.invalidate()
-        }, 1200)
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        setTorch(false)
-        cameraExecutor.shutdown()
-        try { serverSocket?.close() } catch (_: Exception) {}
-        try { clientSocket?.close() } catch (_: Exception) {}
-    }
-
-    inner class GameOverlayView(context: Context) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val pistolBitmap: Bitmap? = BitmapFactory.decodeResource(resources, R.drawable.image_a55cb443)
-
-        private var muzzleFlashAlpha = 0
-        private var hitMarkerAlpha = 0
-        private var damageFlashAlpha = 0
-        private var recoilOffset = 0f
-        var endBannerText: String? = null
-
-        private val fireBtnRect = RectF()
-        private val reloadBtnRect = RectF()
-        private val rematchBtnRect = RectF()
-
-        fun triggerMuzzleFlash() {
-            muzzleFlashAlpha = 230
-            recoilOffset = 45f
-            invalidate()
-        }
-
-        fun triggerHitMarker() {
-            hitMarkerAlpha = 255
-            invalidate()
-        }
-
-        fun triggerDamageFlash() {
-            damageFlashAlpha = 180
-            invalidate()
-        }
-
-        fun showEndResult(text: String) {
-            endBannerText = text
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            val cx = w / 2f
-            val cy = h / 2f
-
-            if (isEnemyTorchVisible && isGameRunning) {
-                val lx = detectedLightX * w
-                val ly = detectedLightY * h
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 5f
-                paint.color = Color.RED
-                canvas.drawCircle(lx, ly, detectedLightRadius + 20f, paint)
-            }
-
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 4f
-            paint.color = if (isEnemyTorchVisible) Color.RED else Color.CYAN
-            canvas.drawCircle(cx, cy, 42f, paint)
-            canvas.drawLine(cx - 65f, cy, cx - 22f, cy, paint)
-            canvas.drawLine(cx + 22f, cy, cx + 65f, cy, paint)
-            canvas.drawLine(cx, cy - 65f, cx, cy - 22f, paint)
-            canvas.drawLine(cx, cy + 22f, cx, cy + 65f, paint)
-
-            if (hitMarkerAlpha > 0) {
-                paint.color = Color.argb(hitMarkerAlpha, 255, 50, 50)
-                paint.strokeWidth = 7f
-                canvas.drawLine(cx - 35f, cy - 35f, cx + 35f, cy + 35f, paint)
-                canvas.drawLine(cx + 35f, cy - 35f, cx - 35f, cy + 35f, paint)
-                hitMarkerAlpha = (hitMarkerAlpha - 25).coerceAtLeast(0)
-                postInvalidateDelayed(16)
-            }
-
-            val bobY = if (isGameRunning) (sin(System.currentTimeMillis() / 180.0) * 6.0).toFloat() else 0f
-            val gunW = w * 0.62f
-            val gunH = gunW * 0.85f
-            val gunLeft = w - gunW + 20f
-            val gunTop = h - gunH + recoilOffset + bobY
-
-            if (muzzleFlashAlpha > 0) {
-                paint.style = Paint.Style.FILL
-                paint.color = Color.argb(muzzleFlashAlpha, 255, 220, 80)
-                canvas.drawCircle(gunLeft + gunW * 0.25f, gunTop + gunH * 0.22f, 95f, paint)
-                muzzleFlashAlpha = (muzzleFlashAlpha - 45).coerceAtLeast(0)
-            }
-
-            if (recoilOffset > 0f) {
-                recoilOffset = (recoilOffset - 6f).coerceAtLeast(0f)
-                postInvalidateDelayed(16)
-            }
-
-            pistolBitmap?.let { bmp ->
-                val destRect = RectF(gunLeft, gunTop, gunLeft + gunW, gunTop + gunH)
-                canvas.drawBitmap(bmp, null, destRect, null)
-            }
-
-            paint.style = Paint.Style.FILL
-            paint.color = Color.parseColor("#88000000")
-            canvas.drawRect(30f, 40f, w - 30f, 145f, paint)
-
-            paint.color = Color.GREEN
-            canvas.drawRect(50f, 75f, 50f + (w * 0.38f) * (myHealth / 100f), 105f, paint)
-            paint.color = Color.WHITE
-            paint.textSize = 28f
-            paint.typeface = Typeface.DEFAULT_BOLD
-            canvas.drawText("YOU: $myHealth HP", 50f, 68f, paint)
-
-            paint.color = Color.RED
-            val enemyBarW = (w * 0.38f) * (enemyHealth / 100f)
-            canvas.drawRect(w - 50f - enemyBarW, 75f, w - 50f, 105f, paint)
-            canvas.drawText("ENEMY: $enemyHealth HP", w - 50f - (w * 0.38f), 68f, paint)
-
-            paint.color = Color.YELLOW
-            paint.textSize = 36f
-            val ammoLabel = if (isReloading) "RELOADING..." else "AMMO: $ammo / $maxAmmo"
-            canvas.drawText(ammoLabel, 45f, h - 220f, paint)
-
-            fireBtnRect.set(40f, h - 190f, 260f, h - 40f)
-            paint.color = Color.argb(210, 220, 30, 30)
-            canvas.drawRoundRect(fireBtnRect, 30f, 30f, paint)
-            paint.color = Color.WHITE
-            paint.textSize = 40f
-            canvas.drawText("FIRE", fireBtnRect.centerX() - 45f, fireBtnRect.centerY() + 14f, paint)
-
-            reloadBtnRect.set(285f, h - 160f, 455f, h - 55f)
-            paint.color = Color.argb(200, 40, 140, 220)
-            canvas.drawRoundRect(reloadBtnRect, 24f, 24f, paint)
-            paint.color = Color.WHITE
-            paint.textSize = 28f
-            canvas.drawText("RELOAD", reloadBtnRect.centerX() - 55f, reloadBtnRect.centerY() + 10f, paint)
-
-            if (damageFlashAlpha > 0) {
-                paint.color = Color.argb(damageFlashAlpha, 255, 0, 0)
-                canvas.drawRect(0f, 0f, w, h, paint)
-                damageFlashAlpha = (damageFlashAlpha - 20).coerceAtLeast(0)
-                postInvalidateDelayed(16)
-            }
-
-            endBannerText?.let { banner ->
-                paint.color = Color.argb(215, 10, 15, 25)
-                canvas.drawRect(0f, 0f, w, h, paint)
-
-                paint.color = if (banner.contains("VICTORY")) Color.CYAN else Color.RED
-                paint.textSize = 58f
-                canvas.drawText(banner, cx - 230f, cy - 40f, paint)
-
-                rematchBtnRect.set(cx - 170f, cy + 30f, cx + 170f, cy + 130f)
-                paint.color = Color.GREEN
-                canvas.drawRoundRect(rematchBtnRect, 25f, 25f, paint)
-                paint.color = Color.BLACK
-                paint.textSize = 36f
-                canvas.drawText("PLAY AGAIN", rematchBtnRect.centerX() - 105f, rematchBtnRect.centerY() + 12f, paint)
-            }
-        }
-
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (event.action == MotionEvent.ACTION_DOWN) {
-                val x = event.x
-                val y = event.y
-                if (endBannerText != null && rematchBtnRect.contains(x, y)) {
-                    sendNet("REMATCH")
-                    resetMatchStats()
-                    return true
-                }
-                if (fireBtnRect.contains(x, y)) {
-                    firePistol()
-                    return true
-                }
-                if (reloadBtnRect.contains(x, y)) {
-                    reloadPistol()
-                    return true
-                }
-            }
-            return super.onTouchEvent(event)
-        }
-    }
-}
+        nsdManager =
