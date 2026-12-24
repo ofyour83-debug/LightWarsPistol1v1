@@ -3,7 +3,8 @@ package com.lightwars.pistol
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.*
+import android.graphics.Color
+import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -11,7 +12,9 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.*
 import android.util.TypedValue
-import android.view.*
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.widget.*
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
@@ -58,32 +61,30 @@ class MainActivity : AppCompatActivity() {
     private val serviceName = "LightWarsPistolRoom"
 
     private var isHost = false
-    private var isGameRunning = false
-    private var isRespawning = false
-    private var respawnCountdown = 0
+    var isGameRunning = false
+    var isRespawning = false
+    var respawnCountdown = 0
 
-    // 15 Rounds Win Match System
-    private var myRoundsWon = 0
-    private var enemyRoundsWon = 0
+    var myRoundsWon = 0
+    var enemyRoundsWon = 0
     private val targetRoundsToWin = 15
 
-    private var myHealth = 100
-    private var enemyHealth = 100
-    private var ammo = 15
-    private val maxAmmo = 15
-    private var isReloading = false
+    var myHealth = 100
+    var enemyHealth = 100
+    var ammo = 15
+    val maxAmmo = 15
+    var isReloading = false
     private var lastShotTime = 0L
 
-    // Silent AR Human Tracking + Single Match-Start Lock Animation
     @Volatile private var isEnemyTracked = false
     @Volatile private var hasShownMatchStartLock = false
     @Volatile private var lostFrameCount = 0
-    private var smoothLeft = 0.35f
-    private var smoothTop = 0.15f
-    private var smoothRight = 0.65f
-    private var smoothBottom = 0.90f
-    private var smoothHeadX = 0.5f
-    private var smoothHeadY = 0.25f
+    var smoothLeft = 0.35f
+    var smoothTop = 0.15f
+    var smoothRight = 0.65f
+    var smoothBottom = 0.90f
+    var smoothHeadX = 0.5f
+    var smoothHeadY = 0.25f
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -303,7 +304,6 @@ class MainActivity : AppCompatActivity() {
                             smoothHeadY = rawHeadY
                             isEnemyTracked = true
 
-                            // Trigger ONLY ONCE at the start of the match, then never again
                             if (isGameRunning && !hasShownMatchStartLock) {
                                 hasShownMatchStartLock = true
                                 mainHandler.post {
@@ -324,9 +324,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 } else {
                     lostFrameCount++
-                    if (lostFrameCount > 8) {
-                        isEnemyTracked = false
-                    }
+                    if (lostFrameCount > 8) isEnemyTracked = false
                 }
             }
             .addOnFailureListener {
@@ -340,54 +338,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playLockBeepSound() {
-        Thread {
-            try {
-                val sampleRate = 22050
-                val numSamples = (sampleRate * 0.09).toInt()
-                val buffer = ShortArray(numSamples)
-                for (i in 0 until numSamples) {
-                    val t = i.toDouble() / sampleRate
-                    val freq = if (t < 0.045) 1100.0 else 1550.0
-                    val env = exp(-t * 25.0)
-                    buffer[i] = (sin(2.0 * PI * freq * t) * env * 22000.0).toInt().toShort()
-                }
-                val track = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(buffer.size * 2)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
-                track.write(buffer, 0, buffer.size)
-                track.play()
-                Thread.sleep(110)
-                track.release()
-            } catch (_: Exception) {}
-        }.start()
+        playTone(0.09) { t ->
+            val freq = if (t < 0.045) 1100.0 else 1550.0
+            sin(2.0 * PI * freq * t) * exp(-t * 25.0) * 0.7
+        }
     }
 
     private fun playRealGunshotSound() {
+        playTone(0.18) { t ->
+            val envelope = exp(-t * 28.0)
+            val punch = sin(2.0 * PI * (145.0 * exp(-t * 16.0)) * t) * 0.72
+            val crack = (Random.nextDouble() * 2.0 - 1.0) * 0.88
+            (punch + crack) * envelope
+        }
+    }
+
+    private fun playReloadSound() {
+        playTone(0.12) { t ->
+            val click1 = if (t < 0.03) sin(2.0 * PI * 950.0 * t) * exp(-t * 60.0) else 0.0
+            val click2 = if (t > 0.06) sin(2.0 * PI * 1350.0 * (t - 0.06)) * exp(-(t - 0.06) * 60.0) else 0.0
+            (click1 + click2) * 0.85
+        }
+    }
+
+    private fun playTone(durationSec: Double, gen: (Double) -> Double) {
         Thread {
             try {
                 val sampleRate = 22050
-                val numSamples = (sampleRate * 0.18).toInt()
+                val numSamples = (sampleRate * durationSec).toInt()
                 val buffer = ShortArray(numSamples)
                 for (i in 0 until numSamples) {
-                    val t = i.toDouble() / sampleRate
-                    val envelope = exp(-t * 28.0)
-                    val punch = sin(2.0 * PI * (145.0 * exp(-t * 16.0)) * t) * 0.72
-                    val crack = (Random.nextDouble() * 2.0 - 1.0) * 0.88
-                    val sample = ((punch + crack) * envelope * 32767.0).toInt().coerceIn(-32767, 32767)
+                    val sample = (gen(i.toDouble() / sampleRate) * 32767.0).toInt().coerceIn(-32767, 32767)
                     buffer[i] = sample.toShort()
                 }
                 val track = AudioTrack.Builder()
@@ -409,44 +390,7 @@ class MainActivity : AppCompatActivity() {
                     .build()
                 track.write(buffer, 0, buffer.size)
                 track.play()
-                Thread.sleep(210)
-                track.release()
-            } catch (_: Exception) {}
-        }.start()
-    }
-
-    private fun playReloadSound() {
-        Thread {
-            try {
-                val sampleRate = 22050
-                val numSamples = (sampleRate * 0.12).toInt()
-                val buffer = ShortArray(numSamples)
-                for (i in 0 until numSamples) {
-                    val t = i.toDouble() / sampleRate
-                    val click1 = if (t < 0.03) sin(2.0 * PI * 950.0 * t) * exp(-t * 60.0) else 0.0
-                    val click2 = if (t > 0.06) sin(2.0 * PI * 1350.0 * (t - 0.06)) * exp(-(t - 0.06) * 60.0) else 0.0
-                    buffer[i] = ((click1 + click2) * 28000.0).toInt().coerceIn(-32767, 32767).toShort()
-                }
-                val track = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(buffer.size * 2)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
-                track.write(buffer, 0, buffer.size)
-                track.play()
-                Thread.sleep(150)
+                Thread.sleep((durationSec * 1000).toLong() + 30)
                 track.release()
             } catch (_: Exception) {}
         }.start()
@@ -487,4 +431,217 @@ class MainActivity : AppCompatActivity() {
     private fun startClientDiscovery() {
         isHost = false
         statusText.text = "Dost ka room dhoond rahe hain..."
-        nsdManager =
+        nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
+        discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onServiceFound(service: NsdServiceInfo) {
+                if (service.serviceType.contains("_lightwars")) {
+                    nsdManager?.resolveService(service, object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(info: NsdServiceInfo, code: Int) {}
+                        override fun onServiceResolved(info: NsdServiceInfo) {
+                            connectToHost(info.host, info.port)
+                        }
+                    })
+                }
+            }
+            override fun onServiceLost(service: NsdServiceInfo) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, code: Int) {}
+            override fun onStopDiscoveryFailed(serviceType: String, code: Int) {}
+        }
+        nsdManager?.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+    }
+
+    private fun connectToHost(host: InetAddress, port: Int) {
+        Thread {
+            try {
+                val socket = Socket(host, port)
+                setupConnectedSocket(socket)
+            } catch (e: Exception) {
+                mainHandler.post { statusText.text = "Connect failed: ${e.message}" }
+            }
+        }.start()
+    }
+
+    private fun setupConnectedSocket(socket: Socket) {
+        clientSocket = socket
+        outWriter = PrintWriter(socket.getOutputStream(), true)
+        val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+        mainHandler.post { startFullMatch() }
+        Thread {
+            try {
+                while (true) {
+                    val msg = reader.readLine() ?: break
+                    handleNetworkMessage(msg)
+                }
+            } catch (_: Exception) {}
+        }.start()
+    }
+
+    private fun sendNet(msg: String) {
+        Thread {
+            try { outWriter?.println(msg) } catch (_: Exception) {}
+        }.start()
+    }
+
+    private fun handleNetworkMessage(msg: String) {
+        mainHandler.post {
+            when {
+                msg.startsWith("HIT:") -> {
+                    if (isGameRunning && !isRespawning) {
+                        val dmg = msg.removePrefix("HIT:").toIntOrNull() ?: 9
+                        myHealth = (myHealth - dmg).coerceAtLeast(0)
+                        playRealGunshotSound()
+                        gameOverlay.triggerDamageFlash()
+                        if (myHealth <= 0) {
+                            enemyRoundsWon++
+                            sendNet("ROUND_DEAD")
+                            handleRoundEnd(wonRound = false)
+                        }
+                    }
+                }
+                msg == "ROUND_DEAD" -> {
+                    if (isGameRunning && !isRespawning) {
+                        myRoundsWon++
+                        handleRoundEnd(wonRound = true)
+                    }
+                }
+                msg == "REMATCH" -> startFullMatch()
+            }
+            gameOverlay.invalidate()
+        }
+    }
+
+    private fun handleRoundEnd(wonRound: Boolean) {
+        if (myRoundsWon >= targetRoundsToWin) {
+            isGameRunning = false
+            isRespawning = false
+            gameOverlay.showEndResult("MATCH VICTORY! ($myRoundsWon - $enemyRoundsWon)")
+            return
+        }
+        if (enemyRoundsWon >= targetRoundsToWin) {
+            isGameRunning = false
+            isRespawning = false
+            gameOverlay.showEndResult("MATCH LOST! ($myRoundsWon - $enemyRoundsWon)")
+            return
+        }
+
+        isRespawning = true
+        respawnCountdown = 3
+        gameOverlay.roundStatusBanner = if (wonRound) "ROUND WON!" else "ELIMINATED!"
+        gameOverlay.invalidate()
+
+        mainHandler.postDelayed({ if (isRespawning) { respawnCountdown = 2; gameOverlay.invalidate() } }, 1000)
+        mainHandler.postDelayed({ if (isRespawning) { respawnCountdown = 1; gameOverlay.invalidate() } }, 2000)
+        mainHandler.postDelayed({
+            if (isRespawning) {
+                myHealth = 100
+                enemyHealth = 100
+                ammo = maxAmmo
+                isReloading = false
+                isRespawning = false
+                gameOverlay.roundStatusBanner = null
+                playReloadSound()
+                gameOverlay.invalidate()
+            }
+        }, 3000)
+    }
+
+    private fun startFullMatch() {
+        lobbyLayout.visibility = View.GONE
+        gameOverlay.visibility = View.VISIBLE
+        myRoundsWon = 0
+        enemyRoundsWon = 0
+        myHealth = 100
+        enemyHealth = 100
+        ammo = maxAmmo
+        isReloading = false
+        isRespawning = false
+        isGameRunning = true
+        isEnemyTracked = false
+        hasShownMatchStartLock = false
+        gameOverlay.roundStatusBanner = null
+        gameOverlay.endBannerText = null
+        cameraControl?.enableTorch(false)
+        gameOverlay.invalidate()
+    }
+
+    fun onFireClicked() {
+        if (!isGameRunning || isRespawning || isReloading) return
+        val now = System.currentTimeMillis()
+        if (now - lastShotTime < 180) return
+        lastShotTime = now
+
+        if (ammo <= 0) {
+            onReloadClicked()
+            return
+        }
+
+        ammo--
+        playRealGunshotSound()
+
+        val w = gameOverlay.width.toFloat()
+        val h = gameOverlay.height.toFloat()
+        val aimX = w / 2f
+        val aimY = h / 2f
+
+        if (isEnemyTracked && w > 0 && h > 0) {
+            val hx = smoothHeadX * w
+            val hy = smoothHeadY * h
+            val bLeft = smoothLeft * w
+            val bTop = smoothTop * h
+            val bRight = smoothRight * w
+            val bBottom = smoothBottom * h
+
+            val headDist = hypot(aimX - hx, aimY - hy)
+            if (headDist <= 68f) {
+                val dmg = 16
+                enemyHealth = (enemyHealth - dmg).coerceAtLeast(0)
+                sendNet("HIT:$dmg")
+                gameOverlay.triggerGunFireEffect(hx, hy)
+                gameOverlay.triggerHitMarker(hx, hy, isHeadshot = true)
+            } else if (aimX in bLeft..bRight && aimY in bTop..bBottom) {
+                val dmg = 9
+                enemyHealth = (enemyHealth - dmg).coerceAtLeast(0)
+                sendNet("HIT:$dmg")
+                gameOverlay.triggerGunFireEffect(aimX, aimY)
+                gameOverlay.triggerHitMarker(aimX, aimY, isHeadshot = false)
+            } else {
+                gameOverlay.triggerGunFireEffect(aimX, aimY)
+            }
+        } else {
+            gameOverlay.triggerGunFireEffect(aimX, aimY)
+        }
+
+        if (ammo == 0) onReloadClicked()
+        gameOverlay.invalidate()
+    }
+
+    fun onReloadClicked() {
+        if (isReloading || isRespawning) return
+        isReloading = true
+        playReloadSound()
+        gameOverlay.invalidate()
+        mainHandler.postDelayed({
+            ammo = maxAmmo
+            isReloading = false
+            playReloadSound()
+            gameOverlay.invalidate()
+        }, 1000)
+    }
+
+    fun onRematchClicked() {
+        sendNet("REMATCH")
+        startFullMatch()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        cameraControl?.enableTorch(false)
+        poseDetector.close()
+        cameraExecutor.shutdown()
+        try { serverSocket?.close() } catch (_: Exception) {}
+        try { clientSocket?.close() } catch (_: Exception) {}
+    }
+}
+
