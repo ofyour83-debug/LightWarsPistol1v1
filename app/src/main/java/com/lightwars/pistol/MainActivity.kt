@@ -469,7 +469,7 @@ class MainActivity : AppCompatActivity() {
 
     inner class GameOverlayView(context: Context) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val pistolBitmap: Bitmap? = BitmapFactory.decodeResource(resources, R.drawable.pistol)
+        private val pistolBitmap: Bitmap? = BitmapFactory.decodeResource(resources, R.drawable.image_a55cb443)
 
         private var muzzleFlashAlpha = 0
         private var hitMarkerAlpha = 0
