@@ -293,7 +293,7 @@ class GameOverlayView(context: Context) : View(context) {
         }
 
         // Top score & enemy HP bar (compact pill)
-        val scoreText = "${act.myRoundsWon} • 10 •${act.enemyRoundsWon}"
+        val scoreText = "${act.myRoundsWon} • 10 • ${act.enemyRoundsWon}"
         paint.textSize = 18f
         paint.typeface = Typeface.DEFAULT_BOLD
         val scoreW = paint.measureText(scoreText)
@@ -311,4 +311,245 @@ class GameOverlayView(context: Context) : View(context) {
         canvas.drawRoundRect(RectF(eBarLeft, eBarTop, eBarLeft + eBarTotalW, eBarTop + 6f), 3f, 3f, paint)
         paint.color = Color.argb(210, 255, 70, 70)
         val eFill = eBarTotalW * (act.enemyHealth / 100f).coerceIn(0f, 1f)
-        canvas.drawRoundRect(RectF(eBarLeft, eBarTop, eBarLeft + eFill, eBarTop + 
+        canvas.drawRoundRect(RectF(eBarLeft, eBarTop, eBarLeft + eFill, eBarTop + 6f), 3f, 3f, paint)
+
+        // Left thin HP bar (reference-style)
+        val leftBarX = 32f
+        val barTop = h * 0.26f
+        val barBottom = h * 0.62f
+        val barW = 4f
+        val totalBarH = barBottom - barTop
+        paint.color = Color.argb(70, 255, 255, 255)
+        canvas.drawRoundRect(RectF(leftBarX, barTop, leftBarX + barW, barBottom), 2f, 2f, paint)
+        val myHpFrac = (act.myHealth / 100f).coerceIn(0f, 1f)
+        paint.color = Color.argb(235, 255, 255, 255)
+        canvas.drawRoundRect(
+            RectF(leftBarX, barBottom - totalBarH * myHpFrac, leftBarX + barW, barBottom),
+            2f, 2f, paint
+        )
+        paint.textSize = 17f
+        paint.color = Color.argb(220, 255, 255, 255)
+        canvas.drawText("${act.myHealth}", leftBarX - 10f, barTop - 12f, paint)
+
+        // Right segmented ammo bar (reference-style)
+        val rightBarX = w - 38f
+        val segCount = act.maxAmmo.coerceAtLeast(1)
+        val segGap = 4f
+        val segH = ((totalBarH - segGap * (segCount - 1)) / segCount).coerceAtLeast(3f)
+        val ammoCount = if (act.isReloading) 0 else act.ammo.coerceIn(0, segCount)
+        for (i in 0 until segCount) {
+            val segBottom = barBottom - i * (segH + segGap)
+            val segTop = segBottom - segH
+            paint.color = if (i < ammoCount) {
+                Color.argb(230, 255, 255, 255)
+            } else {
+                Color.argb(45, 255, 255, 255)
+            }
+            canvas.drawRect(rightBarX, segTop, rightBarX + 8f, segBottom, paint)
+        }
+        paint.textSize = 17f
+        paint.color = if (act.isReloading) Color.YELLOW else Color.argb(225, 255, 255, 255)
+        val ammoLabel = if (act.isReloading) "..." else "${act.ammo}"
+        canvas.drawText(ammoLabel, rightBarX - 6f, barTop - 12f, paint)
+
+        // AIM button (bottom-left circle)
+        aimBtnRadius = min(w, h) * 0.072f
+        aimBtnCenter.set(aimBtnRadius + 40f, h - aimBtnRadius - 42f)
+        paint.style = Paint.Style.FILL
+        paint.color = if (isAiming) Color.argb(85, 255, 255, 255) else Color.argb(32, 0, 0, 0)
+        canvas.drawCircle(aimBtnCenter.x, aimBtnCenter.y, aimBtnRadius, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2f
+        paint.color = Color.argb(190, 255, 255, 255)
+        canvas.drawCircle(aimBtnCenter.x, aimBtnCenter.y, aimBtnRadius, paint)
+        paint.style = Paint.Style.FILL
+        paint.textSize = 17f
+        paint.color = Color.argb(235, 255, 255, 255)
+        val aimTw = paint.measureText("AIM")
+        canvas.drawText("AIM", aimBtnCenter.x - aimTw / 2f, aimBtnCenter.y + 6f, paint)
+
+        // FIRE button (bottom-right circle)
+        fireBtnRadius = min(w, h) * 0.092f
+        fireBtnCenter.set(w - fireBtnRadius - 40f, h - fireBtnRadius - 42f)
+        paint.style = Paint.Style.FILL
+        paint.color = when {
+            isManualLocked -> Color.argb(85, 255, 70, 70)
+            act.isReloading -> Color.argb(65, 255, 200, 50)
+            else -> Color.argb(36, 0, 0, 0)
+        }
+        canvas.drawCircle(fireBtnCenter.x, fireBtnCenter.y, fireBtnRadius, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.4f
+        paint.color = if (isManualLocked) Color.argb(230, 255, 90, 90) else Color.argb(210, 255, 255, 255)
+        canvas.drawCircle(fireBtnCenter.x, fireBtnCenter.y, fireBtnRadius, paint)
+        paint.style = Paint.Style.FILL
+        paint.textSize = 20f
+        paint.color = Color.argb(240, 255, 255, 255)
+        val fireLabel = when {
+            isManualLocked -> "LOCKED"
+            act.isReloading -> "RELOAD"
+            else -> "FIRE"
+        }
+        val fireTw = paint.measureText(fireLabel)
+        canvas.drawText(fireLabel, fireBtnCenter.x - fireTw / 2f, fireBtnCenter.y + 7f, paint)
+
+        // RELOAD button
+        val rW = 92f
+        val rH = 34f
+        reloadBtnRect.set(
+            fireBtnCenter.x - rW / 2f,
+            fireBtnCenter.y - fireBtnRadius - rH - 14f,
+            fireBtnCenter.x + rW / 2f,
+            fireBtnCenter.y - fireBtnRadius - 14f
+        )
+        paint.style = Paint.Style.FILL
+        paint.color = if (act.isReloading) Color.argb(110, 255, 190, 0) else Color.argb(45, 0, 0, 0)
+        canvas.drawRoundRect(reloadBtnRect, 16f, 16f, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.6f
+        paint.color = Color.argb(175, 255, 255, 255)
+        canvas.drawRoundRect(reloadBtnRect, 16f, 16f, paint)
+        paint.style = Paint.Style.FILL
+        paint.textSize = 15f
+        val relLabel = if (act.isReloading) "RELOADING" else "RELOAD"
+        val relTw = paint.measureText(relLabel)
+        canvas.drawText(relLabel, reloadBtnRect.centerX() - relTw / 2f, reloadBtnRect.centerY() + 5f, paint)
+
+        // LOCK button
+        lockBtnRect.set(
+            aimBtnCenter.x - rW / 2f,
+            aimBtnCenter.y - aimBtnRadius - rH - 14f,
+            aimBtnCenter.x + rW / 2f,
+            aimBtnCenter.y - aimBtnRadius - 14f
+        )
+        paint.style = Paint.Style.FILL
+        paint.color = if (isManualLocked) Color.argb(110, 220, 50, 50) else Color.argb(45, 0, 0, 0)
+        canvas.drawRoundRect(lockBtnRect, 16f, 16f, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.6f
+        paint.color = Color.argb(185, 255, 255, 255)
+        canvas.drawRoundRect(lockBtnRect, 16f, 16f, paint)
+        paint.style = Paint.Style.FILL
+        paint.textSize = 15f
+        val lockLabel = if (isManualLocked) "UNLOCK" else "LOCK"
+        val lockTw = paint.measureText(lockLabel)
+        canvas.drawText(lockLabel, lockBtnRect.centerX() - lockTw / 2f, lockBtnRect.centerY() + 5f, paint)
+
+        // MARK toggle button (top-left, compact; shows TAP ENEMY only while picking)
+        markBtnRect.set(24f, 18f, 126f, 50f)
+        paint.style = Paint.Style.FILL
+        paint.color = if (isManualMarkMode) Color.argb(185, 255, 170, 0) else Color.argb(55, 0, 0, 0)
+        canvas.drawRoundRect(markBtnRect, 14f, 14f, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.6f
+        paint.color = Color.argb(200, 255, 255, 255)
+        canvas.drawRoundRect(markBtnRect, 14f, 14f, paint)
+        paint.style = Paint.Style.FILL
+        paint.textSize = 14f
+        val mLabel = if (isManualMarkMode) "TAP ENEMY" else "MARK"
+        val mTw = paint.measureText(mLabel)
+        canvas.drawText(mLabel, markBtnRect.centerX() - mTw / 2f, markBtnRect.centerY() + 5f, paint)
+
+        if (damageFlashAlpha > 0) {
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(damageFlashAlpha, 255, 0, 0)
+            canvas.drawRect(0f, 0f, w, h, paint)
+            damageFlashAlpha = (damageFlashAlpha - 22).coerceAtLeast(0)
+            postInvalidateDelayed(16)
+        }
+
+        if (act.isRespawning && roundStatusBanner != null) {
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(175, 10, 15, 25)
+            canvas.drawRect(0f, 0f, w, h, paint)
+
+            paint.color = if (roundStatusBanner!!.contains("WON")) Color.GREEN else Color.RED
+            paint.textSize = 52f
+            val bannerW = paint.measureText(roundStatusBanner!!)
+            canvas.drawText(roundStatusBanner!!, cx - bannerW / 2f, cy - 25f, paint)
+
+            paint.color = Color.YELLOW
+            paint.textSize = 36f
+            val respText = "RESPAWNING IN ${act.respawnCountdown}..."
+            val respW = paint.measureText(respText)
+            canvas.drawText(respText, cx - respW / 2f, cy + 40f, paint)
+        }
+
+        endBannerText?.let { banner ->
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(225, 10, 15, 25)
+            canvas.drawRect(0f, 0f, w, h, paint)
+
+            paint.color = if (banner.contains("VICTORY")) Color.CYAN else Color.RED
+            paint.textSize = 48f
+            val bW = paint.measureText(banner)
+            canvas.drawText(banner, cx - bW / 2f, cy - 30f, paint)
+
+            rematchBtnRect.set(cx - 160f, cy + 25f, cx + 160f, cy + 115f)
+            paint.style = Paint.Style.FILL
+            paint.color = Color.GREEN
+            canvas.drawRoundRect(rematchBtnRect, 22f, 22f, paint)
+            paint.color = Color.BLACK
+            paint.textSize = 32f
+            val pTw = paint.measureText("PLAY AGAIN")
+            canvas.drawText("PLAY AGAIN", rematchBtnRect.centerX() - pTw / 2f, rematchBtnRect.centerY() + 10f, paint)
+        }
+    }
+
+    private fun isInsideCircle(x: Float, y: Float, center: PointF, radius: Float): Boolean {
+        val dx = x - center.x
+        val dy = y - center.y
+        return dx * dx + dy * dy <= radius * radius
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val act = context as? MainActivity ?: return false
+        if (event.action == MotionEvent.ACTION_DOWN) {
+            val x = event.x
+            val y = event.y
+            val w = width.toFloat().coerceAtLeast(1f)
+            val h = height.toFloat().coerceAtLeast(1f)
+
+            if (endBannerText != null && rematchBtnRect.contains(x, y)) {
+                resetForFullRematch()
+                act.onRematchClicked()
+                return true
+            }
+            if (markBtnRect.contains(x, y)) {
+                isManualMarkMode = !isManualMarkMode
+                invalidate()
+                return true
+            }
+            if (lockBtnRect.contains(x, y)) {
+                isManualLocked = !isManualLocked
+                invalidate()
+                return true
+            }
+            if (isInsideCircle(x, y, fireBtnCenter, fireBtnRadius)) {
+                if (!isManualLocked) {
+                    act.onFireClicked()
+                }
+                return true
+            }
+            if (isInsideCircle(x, y, aimBtnCenter, aimBtnRadius)) {
+                isAiming = !isAiming
+                invalidate()
+                return true
+            }
+            if (reloadBtnRect.contains(x, y)) {
+                act.onReloadClicked()
+                return true
+            }
+
+            if (isManualMarkMode) {
+                markedNormX = (x / w).coerceIn(0f, 1f)
+                markedNormY = (y / h).coerceIn(0f, 1f)
+                isTargetLockedToMark = true
+                isManualMarkMode = false
+                invalidate()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+}
