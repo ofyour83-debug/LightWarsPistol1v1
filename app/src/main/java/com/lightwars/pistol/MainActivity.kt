@@ -509,14 +509,14 @@ class MainActivity : ComponentActivity(), GameOverlayView.Listener {
             } else {
                 @Suppress("DEPRECATION")
                 getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-            }.onFailure { android.util.Log.w(TAG, "Haptic feedback is unavailable.", it) }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 vibrator.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
             } else {
                 @Suppress("DEPRECATION")
                 vibrator.vibrate(durationMs)
             }
-        }
+        }.onFailure { android.util.Log.w(TAG, "Haptic feedback is unavailable.", it) }
     }
 
     private fun acquireMulticastLock() {
