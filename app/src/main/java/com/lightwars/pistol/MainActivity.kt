@@ -8,6 +8,7 @@ import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.*
@@ -36,6 +37,7 @@ import java.io.PrintWriter
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.Collections
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -65,6 +67,14 @@ class MainActivity : AppCompatActivity() {
     private var outWriter: PrintWriter? = null
     private val serviceType = "_lightwars._tcp."
     private val serviceName = "LightWarsPistolRoom"
+
+    private val localPlayerId by lazy { if (isHost) "HOST" else "CLIENT" }
+    private val enemyPlayerId by lazy { if (isHost) "CLIENT" else "HOST" }
+    private var isSoloMode = false
+
+    private val activeAudioTracks: MutableList<AudioTrack> = Collections.synchronizedList(mutableListOf())
+    private var gunshotPlayer: MediaPlayer? = null
+    @Volatile private var isDestroyed = false
 
     private var isHost = false
     var matchPhase = MatchPhase.MARKING
@@ -257,6 +267,7 @@ class MainActivity : AppCompatActivity() {
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
+            if (isDestroyed) return@addListener
             val cameraProvider = cameraProviderFuture.get()
             val preview = Preview.Builder()
                 .setTargetRotation(cameraPreview.display?.rotation ?: Surface.ROTATION_0)
@@ -267,13 +278,13 @@ class MainActivity : AppCompatActivity() {
 
             @Suppress("DEPRECATION")
             val imageAnalyzer = ImageAnalysis.Builder()
-                .setTargetResolution(Size(640, 480))
+                .setTargetResolution(Size(480, 360))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
                 .also {
                     it.setAnalyzer(cameraExecutor) { imageProxy ->
                         frameCounter++
-                        if (frameCounter % 3 != 0) {
+                        if (frameCounter % 4 != 0) {
                             imageProxy.close()
                             return@setAnalyzer
                         }
@@ -407,7 +418,7 @@ class MainActivity : AppCompatActivity() {
             }
             .addOnCompleteListener {
                 imageProxy.close()
-                if (isGameRunning) {
+                if (isGameRunning && !isDestroyed) {
                     mainHandler.post { gameOverlay.invalidate() }
                 }
             }
@@ -421,6 +432,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playRealGunshotSound() {
+        if (isDestroyed) return
+        try {
+            val resId = resources.getIdentifier("gunshot_punch", "raw", packageName)
+            if (resId != 0) {
+                gunshotPlayer?.release()
+                gunshotPlayer = MediaPlayer.create(this, resId)?.apply {
+                    setOnCompletionListener { mp ->
+                        mp.release()
+                        if (gunshotPlayer === mp) gunshotPlayer = null
+                    }
+                    start()
+                }
+                return
+            }
+        } catch (_: Exception) {}
+
         playTone(0.28) { t ->
             val subFreq = 68.0 * exp(-t * 9.5) + 34.0
             val subBoom = sin(2.0 * PI * subFreq * t) * exp(-t * 14.0) * 1.15
@@ -451,7 +478,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playTone(durationSec: Double, gen: (Double) -> Double) {
+        if (isDestroyed) return
         Thread {
+            var track: AudioTrack? = null
             try {
                 val sampleRate = 22050
                 val numSamples = (sampleRate * durationSec).toInt()
@@ -460,7 +489,7 @@ class MainActivity : AppCompatActivity() {
                     val sample = (gen(i.toDouble() / sampleRate) * 32767.0).toInt().coerceIn(-32767, 32767)
                     buffer[i] = sample.toShort()
                 }
-                val track = AudioTrack.Builder()
+                track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_GAME)
@@ -477,16 +506,38 @@ class MainActivity : AppCompatActivity() {
                     .setBufferSizeInBytes(buffer.size * 2)
                     .setTransferMode(AudioTrack.MODE_STATIC)
                     .build()
+                activeAudioTracks.add(track)
                 track.write(buffer, 0, buffer.size)
                 track.play()
                 Thread.sleep((durationSec * 1000).toLong() + 30)
-                track.release()
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            } finally {
+                track?.let {
+                    activeAudioTracks.remove(it)
+                    try { it.stop() } catch (_: Exception) {}
+                    try { it.release() } catch (_: Exception) {}
+                }
+            }
         }.start()
+    }
+
+    private fun releaseAllAudio() {
+        try { gunshotPlayer?.stop() } catch (_: Exception) {}
+        try { gunshotPlayer?.release() } catch (_: Exception) {}
+        gunshotPlayer = null
+
+        synchronized(activeAudioTracks) {
+            for (track in activeAudioTracks) {
+                try { track.stop() } catch (_: Exception) {}
+                try { track.release() } catch (_: Exception) {}
+            }
+            activeAudioTracks.clear()
+        }
     }
 
     private fun startHost() {
         isHost = true
+        isSoloMode = false
         statusText.text = "Room ban gaya! Dost ke join karne ka intezar..."
         Thread {
             try {
@@ -496,7 +547,9 @@ class MainActivity : AppCompatActivity() {
                 val socket = serverSocket!!.accept()
                 setupConnectedSocket(socket)
             } catch (e: Exception) {
-                mainHandler.post { statusText.text = "Error: ${e.message}" }
+                if (!isDestroyed) {
+                    mainHandler.post { statusText.text = "Error: ${e.message}" }
+                }
             }
         }.start()
     }
@@ -519,6 +572,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startClientDiscovery() {
         isHost = false
+        isSoloMode = false
         statusText.text = "Dost ka room dhoond rahe hain..."
         nsdManager = getSystemService(Context.NSD_SERVICE) as NsdManager
         discoveryListener = object : NsdManager.DiscoveryListener {
@@ -547,7 +601,9 @@ class MainActivity : AppCompatActivity() {
                 val socket = Socket(host, port)
                 setupConnectedSocket(socket)
             } catch (e: Exception) {
-                mainHandler.post { statusText.text = "Connect failed: ${e.message}" }
+                if (!isDestroyed) {
+                    mainHandler.post { statusText.text = "Connect failed: ${e.message}" }
+                }
             }
         }.start()
     }
@@ -573,21 +629,32 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
+    private fun applyDamage(attackerId: String, targetId: String, amount: Int) {
+        if (isSoloMode && attackerId == targetId) return
+        if (attackerId == targetId) return
+        if (matchPhase != MatchPhase.PLAYING || !isGameRunning || isRespawning) return
+
+        if (targetId == localPlayerId) {
+            myHealth = (myHealth - amount).coerceAtLeast(0)
+            playRealGunshotSound()
+            gameOverlay.triggerDamageFlash()
+            if (myHealth <= 0) {
+                enemyRoundsWon++
+                sendNet("ROUND_DEAD")
+                handleRoundEnd(wonRound = false)
+            }
+        } else if (targetId == enemyPlayerId) {
+            enemyHealth = (enemyHealth - amount).coerceAtLeast(0)
+            sendNet("HIT:$amount")
+        }
+    }
+
     private fun handleNetworkMessage(msg: String) {
         mainHandler.post {
             when {
                 msg.startsWith("HIT:") -> {
-                    if (matchPhase == MatchPhase.PLAYING && isGameRunning && !isRespawning) {
-                        val dmg = msg.removePrefix("HIT:").toIntOrNull() ?: bodyDamage
-                        myHealth = (myHealth - dmg).coerceAtLeast(0)
-                        playRealGunshotSound()
-                        gameOverlay.triggerDamageFlash()
-                        if (myHealth <= 0) {
-                            enemyRoundsWon++
-                            sendNet("ROUND_DEAD")
-                            handleRoundEnd(wonRound = false)
-                        }
-                    }
+                    val dmg = msg.removePrefix("HIT:").toIntOrNull() ?: bodyDamage
+                    applyDamage(attackerId = enemyPlayerId, targetId = localPlayerId, amount = dmg)
                 }
                 msg == "ROUND_DEAD" -> {
                     if (isGameRunning && !isRespawning) {
@@ -622,10 +689,10 @@ class MainActivity : AppCompatActivity() {
         gameOverlay.roundStatusBanner = if (wonRound) "ROUND WON!" else "ELIMINATED!"
         gameOverlay.invalidate()
 
-        mainHandler.postDelayed({ if (isRespawning) { respawnCountdown = 2; gameOverlay.invalidate() } }, 1000)
-        mainHandler.postDelayed({ if (isRespawning) { respawnCountdown = 1; gameOverlay.invalidate() } }, 2000)
+        mainHandler.postDelayed({ if (isRespawning && !isDestroyed) { respawnCountdown = 2; gameOverlay.invalidate() } }, 1000)
+        mainHandler.postDelayed({ if (isRespawning && !isDestroyed) { respawnCountdown = 1; gameOverlay.invalidate() } }, 2000)
         mainHandler.postDelayed({
-            if (isRespawning) {
+            if (isRespawning && !isDestroyed) {
                 myHealth = 100
                 enemyHealth = 100
                 ammo = maxAmmo
@@ -654,6 +721,7 @@ class MainActivity : AppCompatActivity() {
         isTargetLockedOnce = false
         lostFrameCount = 0
         lockHintText.visibility = View.VISIBLE
+        gameOverlay.isManualLocked = false
         gameOverlay.roundStatusBanner = null
         gameOverlay.endBannerText = null
         cameraControl?.enableTorch(false)
@@ -661,6 +729,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun onFireClicked() {
+        if (gameOverlay.isManualLocked) return
         if (!isGameRunning || isRespawning || isReloading) return
         val now = System.currentTimeMillis()
         if (now - lastShotTime < 180) return
@@ -695,13 +764,11 @@ class MainActivity : AppCompatActivity() {
 
         val headDist = hypot(aimX - hx, aimY - hy)
         if (headDist <= 68f) {
-            enemyHealth = (enemyHealth - headshotDamage).coerceAtLeast(0)
-            sendNet("HIT:$headshotDamage")
+            applyDamage(attackerId = localPlayerId, targetId = enemyPlayerId, amount = headshotDamage)
             gameOverlay.triggerGunFireEffect(hx, hy)
             gameOverlay.triggerHitMarker(hx, hy, isHeadshot = true)
         } else if (aimX in bLeft..bRight && aimY in bTop..bBottom) {
-            enemyHealth = (enemyHealth - bodyDamage).coerceAtLeast(0)
-            sendNet("HIT:$bodyDamage")
+            applyDamage(attackerId = localPlayerId, targetId = enemyPlayerId, amount = bodyDamage)
             gameOverlay.triggerGunFireEffect(aimX, aimY)
             gameOverlay.triggerHitMarker(aimX, aimY, isHeadshot = false)
         } else {
@@ -718,10 +785,12 @@ class MainActivity : AppCompatActivity() {
         playReloadSound()
         gameOverlay.invalidate()
         mainHandler.postDelayed({
-            ammo = maxAmmo
-            isReloading = false
-            playReloadSound()
-            gameOverlay.invalidate()
+            if (!isDestroyed) {
+                ammo = maxAmmo
+                isReloading = false
+                playReloadSound()
+                gameOverlay.invalidate()
+            }
         }, 1000)
     }
 
@@ -731,9 +800,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        isDestroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
         cameraControl?.enableTorch(false)
-        poseDetector.close()
+        releaseAllAudio()
+        try {
+            registrationListener?.let { nsdManager?.unregisterService(it) }
+        } catch (_: Exception) {}
+        try {
+            discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
+        } catch (_: Exception) {}
+        try { poseDetector.close() } catch (_: Exception) {}
         cameraExecutor.shutdown()
         try { serverSocket?.close() } catch (_: Exception) {}
         try { clientSocket?.close() } catch (_: Exception) {}
