@@ -1,265 +1,898 @@
-package com.example.lightwarsar // Apne project ka package name yahan rakhein
+package com.lightwars.pistol
 
+import android.Manifest
 import android.content.Context
-import android.graphics.*
-import android.util.AttributeSet
+import android.content.pm.PackageManager
+import android.graphics.RectF
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.animation.ValueAnimator
+import android.view.Gravity
 import android.view.View
-import kotlin.math.hypot
-import kotlin.random.Random
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.Camera
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.pose.Pose
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Collections
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import kotlin.math.max
 
-class GameOverlayView @JvmOverloads constructor(
-    context: Context,
-    attrs: AttributeSet? = null
-) : View(context, attrs) {
+class MainActivity : ComponentActivity(), GameOverlayView.Listener {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var cameraExecutor: ExecutorService
+    private lateinit var poseDetector: com.google.mlkit.vision.pose.PoseDetector
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var boundCamera: Camera? = null
+    private var zoomAnimator: ValueAnimator? = null
+    private var previewView: PreviewView? = null
+    private var overlay: GameOverlayView? = null
+    private var lobbyStatus: TextView? = null
+    private var roomCodeLabel: TextView? = null
+    private var network: RoomNetwork? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var sound: ToneGenerator? = null
+    private var lastShotAt = 0L
+    private var isPractice = false
+    private var isHost = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var destroyed = false
 
-    // Game State
-    private var maxAmmo = 15
-    private var currentAmmo = 15
-    private var health = 100
-    private var myScore = 0
-    private var enemyScore = 0
-    private var currentRound = 1
-    private val totalRounds = 10
-
-    // Aim & Recoil Animation State
-    private var isAiming = false
-    private var aimProgress = 0f // 0f = hipfire, 1f = aimed
-    private var recoilOffset = 0f
-    private var muzzleFlashAlpha = 0
-
-    // Pistol Bitmap (Apne drawable folder mein pistol ki image 'pistol' naam se rakhein)
-    private var pistolBitmap: Bitmap? = null
-
-    // Button Coordinates
-    private var aimBtnCenter = PointF()
-    private var fireBtnCenter = PointF()
-    private var reloadBtnRect = RectF()
-    private var btnRadius = 110f
-
-    // Paints
-    private val hudPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 36f
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-    }
-    private val btnStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(200, 255, 255, 255)
-        style = Paint.Style.STROKE
-        strokeWidth = 4f
-    }
-    private val btnFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(60, 0, 0, 0)
-        style = Paint.Style.FILL
-    }
-    private val crosshairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.GREEN
-        strokeWidth = 4f
-        style = Paint.Style.STROKE
-    }
-    private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    init {
-        // Drawable se 'pistol' load karne ki koshish (agar naam alag ho toh yahan badal lein)
-        val resId = context.resources.getIdentifier("pistol", "drawable", context.packageName)
-        if (resId != 0) {
-            pistolBitmap = BitmapFactory.decodeResource(resources, resId)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        cameraExecutor = Executors.newSingleThreadExecutor()
+        poseDetector = PoseDetection.getClient(
+            PoseDetectorOptions.Builder()
+                .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
+                .build()
+        )
+        sound = try {
+            ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+        } catch (error: Exception) {
+            android.util.Log.w(TAG, "Audio effects are unavailable.", error)
+            null
         }
+        applyImmersiveMode()
+        showLobby()
+        observeConnectivity()
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w == 0f || h == 0f) return
-
-        // Smooth Animation Updates
-        val targetAim = if (isAiming) 1f else 0f
-        aimProgress += (targetAim - aimProgress) * 0.2f
-        recoilOffset *= 0.78f
-        if (muzzleFlashAlpha > 0) muzzleFlashAlpha = (muzzleFlashAlpha - 35).coerceAtLeast(0)
-
-        // 1. Draw Crosshair (Center)
-        drawCrosshair(canvas, w / 2f, h / 2f)
-
-        // 2. Draw Pistol & Muzzle Flash
-        drawPistol(canvas, w, h)
-
-        // 3. Draw Top Round Pill & Health/Ammo Bars
-        drawTopHUD(canvas, w, h)
-        drawSideBars(canvas, w, h)
-
-        // 4. Draw AIM, FIRE, RELOAD Buttons
-        drawControls(canvas, w, h)
-
-        // Continuous smooth refresh
-        postInvalidateOnAnimation()
-    }
-
-    private fun drawCrosshair(canvas: Canvas, cx: Float, cy: Float) {
-        val gap = if (isAiming) 10f else 22f + recoilOffset * 0.4f
-        val len = 18f
-        crosshairPaint.color = if (isAiming) Color.CYAN else Color.GREEN
-
-        canvas.drawLine(cx - gap - len, cy, cx - gap, cy, crosshairPaint)
-        canvas.drawLine(cx + gap, cy, cx + gap + len, cy, crosshairPaint)
-        canvas.drawLine(cx, cy - gap - len, cx, cy - gap, crosshairPaint)
-        canvas.drawLine(cx, cy + gap, cx, cy + gap + len, crosshairPaint)
-        canvas.drawCircle(cx, cy, 3f, crosshairPaint)
-    }
-
-    private fun drawPistol(canvas: Canvas, w: Float, h: Float) {
-        // Fixed Scale relative to screen height so it never looks tiny or oversized
-        val targetHeight = h * (0.55f + aimProgress * 0.08f)
-        val hipX = w * 0.62f
-        val aimX = w * 0.50f
-        val currentCenterX = hipX + (aimX - hipX) * aimProgress
-
-        val baseBottomY = h + 30f + recoilOffset
-        val muzzleY = baseBottomY - targetHeight * 0.78f
-
-        // Muzzle Flash effect on fire
-        if (muzzleFlashAlpha > 0) {
-            flashPaint.shader = RadialGradient(
-                currentCenterX, muzzleY, 140f,
-                intArrayOf(
-                    Color.argb(muzzleFlashAlpha, 255, 255, 220),
-                    Color.argb(muzzleFlashAlpha / 2, 255, 160, 0),
-                    Color.TRANSPARENT
-                ),
-                null, Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(currentCenterX, muzzleY, 140f, flashPaint)
-        }
-
-        val bmp = pistolBitmap
-        if (bmp != null) {
-            val aspect = bmp.width.toFloat() / bmp.height.toFloat()
-            val targetWidth = targetHeight * aspect
-            val left = currentCenterX - targetWidth / 2f
-            val top = baseBottomY - targetHeight
-            val destRect = RectF(left, top, left + targetWidth, baseBottomY)
-            canvas.drawBitmap(bmp, null, destRect, null)
+    private fun applyImmersiveMode() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let {
+                it.hide(android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars())
+                it.systemBarsBehavior =
+                    android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
         } else {
-            // Fallback sleek tactical pistol silhouette if drawable isn't named 'pistol'
-            val gunPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(35, 38, 42) }
-            val sightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.GREEN }
-            val gunW = targetHeight * 0.24f
-            val topY = baseBottomY - targetHeight * 0.75f
-            canvas.drawRoundRect(
-                currentCenterX - gunW / 2f, topY,
-                currentCenterX + gunW / 2f, baseBottomY, 18f, 18f, gunPaint
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyImmersiveMode()
+    }
+
+    private fun showLobby() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(28.dp(), 22.dp(), 28.dp(), 22.dp())
+            setBackgroundColor(0xff10151b.toInt())
+        }
+        val title = TextView(this).apply {
+            text = "LIGHT WARS  /  PISTOL 1v1"
+            textSize = 25f
+            setTextColor(0xffe7f3ff.toInt())
+            gravity = Gravity.CENTER
+        }
+        root.addView(title, matchWidth(WRAP_CONTENT))
+        root.addView(spacer(10))
+        val status = TextView(this).apply {
+            text = "LOCAL WI-FI / HOTSPOT MULTIPLAYER"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(0xff9fb2c4.toInt())
+        }
+        lobbyStatus = status
+        root.addView(status, matchWidth(WRAP_CONTENT))
+        root.addView(spacer(22))
+
+        root.addView(menuButton("CREATE 1v1 ROOM") { createRoom(root) }, buttonParams())
+        root.addView(spacer(8))
+        root.addView(menuButton("JOIN 1v1 ROOM") { discoverRooms() }, buttonParams())
+        root.addView(spacer(8))
+        root.addView(menuButton("SOLO PRACTICE") { startPractice() }, buttonParams())
+        setContentView(ScrollView(this).apply {
+            isFillViewport = true
+            addView(root)
+        })
+    }
+
+    private fun createRoom(root: LinearLayout) {
+        isHost = true
+        val manager = getNetwork()
+        try {
+            manager.host()
+            val roomCode = manager.roomCode
+            roomCodeLabel = TextView(this).apply {
+                text = "ROOM CODE  $roomCode\nHOST IP  ${localWifiAddress()}"
+                textSize = 18f
+                gravity = Gravity.CENTER
+                setTextColor(0xff55e6bd.toInt())
+            }
+            root.addView(spacer(12))
+            root.addView(roomCodeLabel, matchWidth(WRAP_CONTENT))
+            lobbyStatus?.text = "Waiting for one player to join..."
+            root.addView(spacer(12))
+            root.addView(menuButton("START MATCH") {
+                if (manager.hasPeer) {
+                    manager.send("START_MATCH")
+                    startMatch()
+                } else {
+                    lobbyStatus?.text = "Waiting for a player to connect first."
+                }
+            }, buttonParams())
+        } catch (error: Exception) {
+            lobbyStatus?.text = "Could not create room: ${error.localizedMessage ?: "network unavailable"}"
+        }
+    }
+
+    private fun discoverRooms() {
+        lobbyStatus?.text = "Searching for rooms on this Wi-Fi / hotspot..."
+        val manager = getNetwork()
+        try {
+            acquireMulticastLock()
+            manager.startDiscovery { rooms ->
+                mainHandler.post {
+                    releaseMulticastLock()
+                    if (destroyed || isFinishing) return@post
+                    if (rooms.isEmpty()) {
+                        lobbyStatus?.text = "No rooms found. Check Wi-Fi, or enter a host IP."
+                        showManualJoin()
+                    } else {
+                        lobbyStatus?.text = "Select a room to join."
+                        val options = rooms.map { "${it.code}  •  ${it.ip}" }.toTypedArray()
+                        android.app.AlertDialog.Builder(this)
+                            .setTitle("Available rooms")
+                            .setItems(options) { _, which ->
+                                isHost = false
+                                manager.join(rooms[which].ip)
+                            }
+                            .setNegativeButton("Enter IP") { _, _ -> showManualJoin() }
+                            .setOnCancelListener { lobbyStatus?.text = "Room search cancelled." }
+                            .show()
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            lobbyStatus?.text = "Room search failed: ${error.localizedMessage ?: "network unavailable"}"
+        }
+        mainHandler.postDelayed({
+            if (!destroyed && lobbyStatus?.text?.startsWith("Searching") == true) showManualJoin()
+        }, 4_000L)
+    }
+
+    private fun showManualJoin() {
+        val input = EditText(this).apply {
+            hint = "Room code or host IP"
+            setSingleLine()
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Join room")
+            .setView(input)
+            .setPositiveButton("JOIN") { _, _ ->
+                val value = input.text.toString().trim()
+                val room = network?.roomForCode(value)
+                if (room != null) {
+                    isHost = false
+                    getNetwork().join(room.ip)
+                } else if (value.length == 4 && value.all { it.isDigit() }) {
+                    discoverRoomCode(value)
+                } else if (value.isNotBlank()) {
+                    isHost = false
+                    getNetwork().join(value)
+                } else {
+                    lobbyStatus?.text = "Enter a valid room code or IP address."
+                }
+            }
+            .setNegativeButton("CANCEL", null)
+            .show()
+    }
+
+    private fun discoverRoomCode(code: String) {
+        lobbyStatus?.text = "Searching for room code $code..."
+        try {
+            acquireMulticastLock()
+            getNetwork().startDiscovery { rooms ->
+                mainHandler.post {
+                    releaseMulticastLock()
+                    if (destroyed || isFinishing) return@post
+                    val room = rooms.firstOrNull { it.code.equals(code, ignoreCase = true) }
+                    if (room == null) {
+                        lobbyStatus?.text = "Room code $code was not found. Check the code and Wi-Fi."
+                    } else {
+                        isHost = false
+                        getNetwork().join(room.ip)
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            lobbyStatus?.text = "Room code search failed: ${error.localizedMessage ?: "network unavailable"}"
+            releaseMulticastLock()
+        }
+    }
+
+    private fun getNetwork(): RoomNetwork {
+        network?.let { return it }
+        return RoomNetwork(
+            onStatus = { message ->
+                mainHandler.post {
+                    if (destroyed) return@post
+                    lobbyStatus?.text = message
+                    val connected = message.contains("connected", ignoreCase = true) &&
+                        !message.contains("disconnected", ignoreCase = true) &&
+                        !message.contains("lost", ignoreCase = true)
+                    overlay?.setNetworkStatus(message, connected)
+                }
+            },
+            onPeerConnected = {
+                mainHandler.post {
+                    if (destroyed) return@post
+                    lobbyStatus?.text = "Player connected. Host can start the match."
+                    overlay?.setNetworkStatus("OPPONENT CONNECTED", true)
+                }
+            },
+            onMessage = { message -> mainHandler.post { if (!destroyed) handleNetworkMessage(message) } }
+        ).also { network = it }
+    }
+
+    private fun handleNetworkMessage(message: JSONObject) {
+        when (message.optString("type")) {
+            "START_MATCH" -> {
+                isHost = false
+                startMatch()
+            }
+            "HIT" -> {
+                vibrate(120)
+                overlay?.receiveDamage(message.optInt("damage", 25).coerceIn(1, 50), message.optBoolean("headshot"))
+                playTone(ToneGenerator.TONE_PROP_ACK, 100)
+            }
+            "ROUND_OVER" -> overlay?.opponentRoundOver()
+            "REMATCH" -> {
+                overlay?.resetGame()
+                lobbyStatus?.text = "Rematch started."
+            }
+        }
+    }
+
+    private fun startPractice() {
+        isPractice = true
+        isHost = false
+        beginGame()
+    }
+
+    private fun startMatch() {
+        isPractice = false
+        beginGame()
+    }
+
+    private fun beginGame() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION_REQUEST)
+            lobbyStatus?.text = "Camera access is required to play."
+            return
+        }
+        val frame = FrameLayout(this)
+        val preview = PreviewView(this).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+        }
+        val gameOverlay = GameOverlayView(this, isPractice, this)
+        previewView = preview
+        overlay = gameOverlay
+        frame.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        frame.addView(gameOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        setContentView(frame)
+        bindCamera(preview)
+    }
+
+    private fun bindCamera(preview: PreviewView) {
+        val providerFuture = ProcessCameraProvider.getInstance(this)
+        providerFuture.addListener({
+            if (destroyed || isFinishing) return@addListener
+            try {
+                val provider = providerFuture.get()
+                cameraProvider = provider
+                val previewUseCase = Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setTargetResolution(android.util.Size(640, 480))
+                    .build()
+                    .also { it.setAnalyzer(cameraExecutor, ::analyzeFrame) }
+                provider.unbindAll()
+                boundCamera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase, analysis)
+            } catch (error: Exception) {
+                Toast.makeText(this, "Camera unavailable: ${error.localizedMessage ?: "permission or device error"}", Toast.LENGTH_LONG).show()
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun analyzeFrame(proxy: ImageProxy) {
+        val mediaImage = proxy.image
+        if (mediaImage == null || destroyed) {
+            proxy.close()
+            return
+        }
+        try {
+            val input = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
+            poseDetector.process(input)
+                .addOnSuccessListener(cameraExecutor) { pose ->
+                    if (!destroyed) {
+                        val boxes = mapPoseToOverlay(pose, proxy.width, proxy.height, proxy.imageInfo.rotationDegrees)
+                        mainHandler.post {
+                            if (!destroyed) overlay?.updateTargets(boxes.first, boxes.second)
+                        }
+                    }
+                }
+                .addOnFailureListener(cameraExecutor) { error ->
+                    android.util.Log.w(TAG, "Pose analysis frame failed.", error)
+                }
+                .addOnCompleteListener(cameraExecutor) { proxy.close() }
+        } catch (error: Exception) {
+            proxy.close()
+            if (!destroyed) android.util.Log.w(TAG, "Could not submit camera frame to pose detection.", error)
+        }
+    }
+
+    private fun mapPoseToOverlay(pose: Pose, sourceWidth: Int, sourceHeight: Int, rotation: Int): Pair<RectF?, RectF?> {
+        val view = overlay ?: return null to null
+        val rotatedWidth = if (rotation == 90 || rotation == 270) sourceHeight.toFloat() else sourceWidth.toFloat()
+        val rotatedHeight = if (rotation == 90 || rotation == 270) sourceWidth.toFloat() else sourceHeight.toFloat()
+        if (rotatedWidth <= 0f || rotatedHeight <= 0f || view.width == 0 || view.height == 0) return null to null
+        val scale = max(view.width / rotatedWidth, view.height / rotatedHeight)
+        val offsetX = (view.width - rotatedWidth * scale) / 2f
+        val offsetY = (view.height - rotatedHeight * scale) / 2f
+
+        fun mapPoint(x: Float, y: Float): android.graphics.PointF {
+            val rotated = when (rotation) {
+                90 -> android.graphics.PointF(sourceHeight - y, x)
+                180 -> android.graphics.PointF(sourceWidth - x, sourceHeight - y)
+                270 -> android.graphics.PointF(y, sourceWidth - x)
+                else -> android.graphics.PointF(x, y)
+            }
+            return android.graphics.PointF(rotated.x * scale + offsetX, rotated.y * scale + offsetY)
+        }
+
+        val nose = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.NOSE)?.position
+        val leftEar = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.LEFT_EAR)?.position
+        val rightEar = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.RIGHT_EAR)?.position
+        val leftShoulder = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.LEFT_SHOULDER)?.position
+        val rightShoulder = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.RIGHT_SHOULDER)?.position
+        val leftHip = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.LEFT_HIP)?.position
+        val rightHip = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.RIGHT_HIP)?.position
+        val head = if (nose != null) {
+            val center = mapPoint(nose.x, nose.y)
+            val earDistance = if (leftEar != null && rightEar != null) {
+                val l = mapPoint(leftEar.x, leftEar.y)
+                val r = mapPoint(rightEar.x, rightEar.y)
+                kotlin.math.hypot(l.x - r.x, l.y - r.y)
+            } else view.width * 0.055f
+            val halfWidth = (earDistance * 0.58f).coerceIn(view.width * 0.018f, view.width * 0.075f)
+            val halfHeight = (earDistance * 0.82f).coerceIn(view.width * 0.022f, view.width * 0.095f)
+            RectF(center.x - halfWidth, center.y - halfHeight, center.x + halfWidth, center.y + halfHeight)
+        } else null
+        val body = if (leftShoulder != null && rightShoulder != null && leftHip != null && rightHip != null) {
+            val points = listOf(leftShoulder, rightShoulder, leftHip, rightHip).map { mapPoint(it.x, it.y) }
+            val shoulderLeft = minOf(points[0].x, points[1].x)
+            val shoulderRight = maxOf(points[0].x, points[1].x)
+            val shoulderWidth = (shoulderRight - shoulderLeft).coerceAtLeast(view.width * 0.05f)
+            val shoulderCenterX = (shoulderLeft + shoulderRight) / 2f
+            val left = shoulderCenterX - shoulderWidth * 0.34f
+            val right = shoulderCenterX + shoulderWidth * 0.34f
+            val top = minOf(points[0].y, points[1].y) + shoulderWidth * 0.06f
+            val hipY = maxOf(points[2].y, points[3].y)
+            val bottom = hipY - shoulderWidth * 0.12f
+            if (bottom > top) RectF(left, top, right, bottom) else null
+        } else null
+        return head to body
+    }
+
+    override fun onFire() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastShotAt < SHOT_COOLDOWN_MS) return
+        lastShotAt = now
+        val view = overlay ?: return
+        if (!view.fireShot()) {
+            playTone(ToneGenerator.TONE_PROP_NACK, 100)
+            return
+        }
+        playTone(ToneGenerator.TONE_PROP_BEEP2, 75)
+        vibrate(28)
+        view.shootAtCrosshair()
+    }
+
+    override fun onHit(damage: Int, headshot: Boolean) {
+        playTone(ToneGenerator.TONE_PROP_ACK, 80)
+        network?.sendHit(damage, headshot)
+    }
+
+    override fun onReload() {
+        overlay?.beginReload()
+        playTone(ToneGenerator.TONE_PROP_BEEP, 100)
+    }
+
+    override fun onAimChanged(isAiming: Boolean) {
+        val camera = boundCamera ?: return
+        val zoom = camera.cameraInfo.zoomState.value ?: return
+        val target = if (isAiming) minOf(1.12f, zoom.maxZoomRatio) else zoom.minZoomRatio
+        zoomAnimator?.cancel()
+        zoomAnimator = ValueAnimator.ofFloat(zoom.zoomRatio, target).apply {
+            duration = 180L
+            addUpdateListener { animator ->
+                runCatching {
+                    camera.cameraControl.setZoomRatio(animator.animatedValue as Float)
+                }.onFailure { error ->
+                    android.util.Log.w(TAG, "Camera zoom adjustment failed.", error)
+                }
+            }
+            start()
+        }
+    }
+
+    override fun onRoundLost() {
+        network?.send("ROUND_OVER")
+    }
+
+    override fun onRematch() {
+        network?.send("REMATCH")
+        overlay?.resetGame()
+    }
+
+    private fun playTone(tone: Int, duration: Int) {
+        runCatching { sound?.startTone(tone, duration) }
+            .onFailure { android.util.Log.w(TAG, "Audio tone could not be played.", it) }
+    }
+
+    private fun vibrate(durationMs: Long) {
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(VibratorManager::class.java).defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }.onFailure { android.util.Log.w(TAG, "Haptic feedback is unavailable.", it) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(durationMs)
+            }
+        }
+    }
+
+    private fun acquireMulticastLock() {
+        if (multicastLock?.isHeld == true) return
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        multicastLock = wifi.createMulticastLock("light-wars-discovery").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        if (multicastLock?.isHeld == true) multicastLock?.release()
+        multicastLock = null
+    }
+
+    private fun observeConnectivity() {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                mainHandler.post { overlay?.setNetworkStatus("NETWORK AVAILABLE", true) }
+            }
+
+            override fun onLost(network: Network) {
+                mainHandler.post { overlay?.setNetworkStatus("WI-FI DISCONNECTED", false) }
+            }
+        }
+        networkCallback = callback
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) manager.registerDefaultNetworkCallback(callback)
+            else manager.registerNetworkCallback(
+                android.net.NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(),
+                callback
             )
-            // Glowing green iron sights
-            canvas.drawCircle(currentCenterX - 18f, topY + 12f, 5f, sightPaint)
-            canvas.drawCircle(currentCenterX + 18f, topY + 12f, 5f, sightPaint)
-            canvas.drawCircle(currentCenterX, topY - 4f, 5f, sightPaint)
+        }.onFailure { android.util.Log.w(TAG, "Network status monitoring could not start.", it) }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == CAMERA_PERMISSION_REQUEST) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                if (network?.hasPeer == true || isPractice) beginGame()
+                else lobbyStatus?.text = "Camera permission granted. Start or join a room to play."
+            } else {
+                Toast.makeText(this, "Camera permission is needed for pose detection and gameplay.", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
-    private fun drawTopHUD(canvas: Canvas, w: Float, h: Float) {
-        val pillW = 340f
-        val pillH = 54f
-        val left = (w - pillW) / 2f
-        val top = 28f
-
-        barPaint.color = Color.argb(150, 20, 20, 20)
-        canvas.drawRoundRect(left, top, left + pillW, top + pillH, 27f, 27f, barPaint)
-
-        hudPaint.textAlign = Paint.Align.CENTER
-        hudPaint.textSize = 30f
-        val roundText = "$myScore  •  $currentRound / $totalRounds ROUNDS  •  $enemyScore"
-        canvas.drawText(roundText, w / 2f, top + 37f, hudPaint)
+    override fun onDestroy() {
+        destroyed = true
+        zoomAnimator?.cancel()
+        zoomAnimator = null
+        boundCamera = null
+        cameraProvider?.unbindAll()
+        poseDetector.close()
+        cameraExecutor.shutdownNow()
+        network?.close()
+        network = null
+        releaseMulticastLock()
+        networkCallback?.let { callback ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
+        }
+        sound?.release()
+        sound = null
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
     }
 
-    private fun drawSideBars(canvas: Canvas, w: Float, h: Float) {
-        // Left: Health Bar
-        val leftX = 65f
-        val barTop = h * 0.24f
-        val barBottom = h * 0.65f
-        val barHeight = barBottom - barTop
+    private fun menuButton(label: String, action: () -> Unit) = Button(this).apply {
+        text = label
+        setTextColor(0xffeaf7ff.toInt())
+        setBackgroundColor(0xff263643.toInt())
+        setOnClickListener { action() }
+    }
 
-        hudPaint.textAlign = Paint.Align.CENTER
-        hudPaint.textSize = 30f
-        canvas.drawText("$health", leftX, barTop - 18f, hudPaint)
+    private fun spacer(heightDp: Int) = View(this).apply { layoutParams = matchWidth(heightDp.dp()) }
+    private fun buttonParams() = LinearLayout.LayoutParams(320.dp(), 54.dp())
+    private fun matchWidth(height: Int) = LinearLayout.LayoutParams(MATCH_PARENT, height)
+    private fun Int.dp() = (this * resources.displayMetrics.density).toInt()
 
-        barPaint.color = Color.argb(90, 255, 255, 255)
-        canvas.drawRect(leftX - 4f, barTop, leftX + 4f, barBottom, barPaint)
+    companion object {
+        private const val TAG = "LightWars"
+        private const val CAMERA_PERMISSION_REQUEST = 100
+        private const val SHOT_COOLDOWN_MS = 180L
+        private const val MATCH_PARENT = LinearLayout.LayoutParams.MATCH_PARENT
+        private const val WRAP_CONTENT = LinearLayout.LayoutParams.WRAP_CONTENT
+    }
+}
 
-        barPaint.color = if (health > 30) Color.WHITE else Color.RED
-        val filledH = barHeight * (health / 100f)
-        canvas.drawRect(leftX - 5f, barBottom - filledH, leftX + 5f, barBottom, barPaint)
+private data class DiscoveredRoom(val code: String, val ip: String)
 
-        // Right: Ammo Segments
-        val rightX = w - 65f
-        canvas.drawText("$currentAmmo", rightX, barTop - 18f, hudPaint)
+private class RoomNetwork(
+    private val onStatus: (String) -> Unit,
+    private val onPeerConnected: () -> Unit,
+    private val onMessage: (JSONObject) -> Unit
+) : AutoCloseable {
+    private val io: ExecutorService = Executors.newCachedThreadPool()
+    private val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val lock = Any()
+    private val discovered = java.util.concurrent.ConcurrentHashMap<String, DiscoveredRoom>()
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var peer: Socket? = null
+    @Volatile private var writer: java.io.BufferedWriter? = null
+    @Volatile private var discoverySocket: DatagramSocket? = null
+    @Volatile private var active = true
+    @Volatile private var lastPongAt = 0L
+    @Volatile private var hostMode = false
+    @Volatile private var remoteHostIp = ""
+    @Volatile private var reconnectScheduled = false
+    @Volatile private var heartbeatStarted = false
+    @Volatile var roomCode: String = (1000..9999).random().toString()
+        private set
+    @Volatile var hasPeer: Boolean = false
+        private set
 
-        val segGap = 6f
-        val segH = (barHeight - segGap * (maxAmmo - 1)) / maxAmmo
-        for (i in 0 until maxAmmo) {
-            val segBottom = barBottom - i * (segH + segGap)
-            val segTop = segBottom - segH
-            barPaint.color = if (i < currentAmmo) Color.WHITE else Color.argb(70, 255, 255, 255)
-            canvas.drawRect(rightX - 8f, segTop, rightX + 8f, segBottom, barPaint)
+    fun host() {
+        hostMode = true
+        startHeartbeat()
+        io.execute {
+            val serverSocket = try {
+                ServerSocket(PORT)
+            } catch (error: Exception) {
+                if (active) onStatus("Could not create room: ${error.localizedMessage ?: "server port unavailable"}")
+                return@execute
+            }
+            if (!active) {
+                runCatching { serverSocket.close() }
+                return@execute
+            }
+            server = serverSocket
+            timer.scheduleAtFixedRate({
+                if (active && !serverSocket.isClosed) broadcastBeacon()
+            }, 0, 1, TimeUnit.SECONDS)
+            onStatus("Room $roomCode is open. Waiting for a player...")
+            while (active && !serverSocket.isClosed) {
+                try {
+                    val socket = serverSocket.accept()
+                    if (hasPeer) {
+                        socket.close()
+                        continue
+                    }
+                    attach(socket)
+                } catch (error: Exception) {
+                    if (active) onStatus("Room server disconnected: ${error.localizedMessage ?: "connection error"}")
+                }
+            }
         }
     }
 
-    private fun drawControls(canvas: Canvas, w: Float, h: Float) {
-        btnRadius = h * 0.11f
-
-        // Left: AIM Button
-        aimBtnCenter.set(w * 0.11f, h * 0.82f)
-        btnFillPaint.color = if (isAiming) Color.argb(120, 0, 200, 255) else Color.argb(70, 0, 0, 0)
-        canvas.drawCircle(aimBtnCenter.x, aimBtnCenter.y, btnRadius, btnFillPaint)
-        canvas.drawCircle(aimBtnCenter.x, aimBtnCenter.y, btnRadius, btnStrokePaint)
-        hudPaint.textSize = 30f
-        canvas.drawText("AIM", aimBtnCenter.x, aimBtnCenter.y + 10f, hudPaint)
-
-        // Right: FIRE Button
-        fireBtnCenter.set(w * 0.89f, h * 0.82f)
-        btnFillPaint.color = Color.argb(80, 255, 50, 50)
-        canvas.drawCircle(fireBtnCenter.x, fireBtnCenter.y, btnRadius * 1.12f, btnFillPaint)
-        canvas.drawCircle(fireBtnCenter.x, fireBtnCenter.y, btnRadius * 1.12f, btnStrokePaint)
-        canvas.drawText("FIRE", fireBtnCenter.x, fireBtnCenter.y + 10f, hudPaint)
-
-        // Above Fire: RELOAD Pill
-        val relW = 140f
-        val relH = 48f
-        val relX = fireBtnCenter.x - relW / 2f
-        val relY = fireBtnCenter.y - btnRadius * 1.12f - 70f
-        reloadBtnRect.set(relX, relY, relX + relW, relY + relH)
-
-        btnFillPaint.color = Color.argb(100, 0, 0, 0)
-        canvas.drawRoundRect(reloadBtnRect, 24f, 24f, btnFillPaint)
-        canvas.drawRoundRect(reloadBtnRect, 24f, 24f, btnStrokePaint)
-        hudPaint.textSize = 24f
-        canvas.drawText("RELOAD", reloadBtnRect.centerX(), reloadBtnRect.centerY() + 8f, hudPaint)
+    fun startDiscovery(callback: (List<DiscoveredRoom>) -> Unit) {
+        discovered.clear()
+        io.execute {
+            val socket = try {
+                DatagramSocket(DISCOVERY_PORT).apply {
+                    soTimeout = 1_000
+                    reuseAddress = true
+                    broadcast = true
+                }
+            } catch (error: Exception) {
+                if (active) onStatus("Room search could not start: ${error.localizedMessage ?: "UDP unavailable"}")
+                callback(emptyList())
+                return@execute
+            }
+            discoverySocket = socket
+            val bytes = ByteArray(1024)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+            try {
+                while (active && System.nanoTime() < deadline) {
+                    try {
+                        val packet = DatagramPacket(bytes, bytes.size)
+                        socket.receive(packet)
+                        val data = String(packet.data, packet.offset, packet.length)
+                        val json = JSONObject(data)
+                        val code = json.optString("code")
+                        val ip = json.optString("ip", packet.address.hostAddress ?: "")
+                        if (code.length == 4 && ip.isNotBlank()) discovered[code] = DiscoveredRoom(code, ip)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // Continue until the short discovery window closes.
+                    } catch (_: Exception) {
+                        if (active) onStatus("A room beacon could not be read.")
+                    }
+                }
+                callback(discovered.values.toList())
+            } finally {
+                if (discoverySocket === socket) discoverySocket = null
+                socket.close()
+            }
+        }
     }
 
-    // Actions
-    fun fireShot(): Boolean {
-        if (currentAmmo <= 0) return false
-        currentAmmo--
-        recoilOffset = 65f + Random.nextFloat() * 15f
-        muzzleFlashAlpha = 255
-        return true
+    fun roomForCode(code: String): DiscoveredRoom? = discovered[code.uppercase()]
+
+    fun join(address: String) {
+        val ip = address.trim()
+        hostMode = false
+        remoteHostIp = ip
+        startHeartbeat()
+        io.execute {
+            connectToHost(ip)
+        }
     }
 
-    fun toggleAim() {
-        isAiming = !isAiming
+    private fun connectToHost(ip: String) {
+        if (!active || hasPeer) return
+        try {
+            onStatus("Connecting to $ip...")
+            attach(Socket().apply { connect(java.net.InetSocketAddress(ip, PORT), 4_000) })
+        } catch (error: Exception) {
+            if (active) onStatus("Could not join room: ${error.localizedMessage ?: "connection failed"}")
+            scheduleReconnect()
+        }
     }
 
-    fun reloadAmmo() {
-        currentAmmo = maxAmmo
+    private fun attach(socket: Socket) {
+        synchronized(lock) {
+            peer?.close()
+            peer = socket
+            socket.tcpNoDelay = true
+            socket.soTimeout = 0
+            writer = socket.getOutputStream().bufferedWriter(Charsets.UTF_8)
+            hasPeer = true
+            lastPongAt = System.currentTimeMillis()
+        }
+        onPeerConnected()
+        onStatus("Connected to opponent.")
+        io.execute {
+            try {
+                socket.getInputStream().bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.forEach { line ->
+                        if (active && line.length <= MAX_LINE_LENGTH) {
+                            runCatching { JSONObject(line) }
+                                .onSuccess { message ->
+                                    when (message.optString("type")) {
+                                        "PING" -> send("PONG")
+                                        "PONG" -> lastPongAt = System.currentTimeMillis()
+                                        else -> onMessage(message)
+                                    }
+                                }
+                                .onFailure { onStatus("Ignored an invalid network message.") }
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                if (active) onStatus("Opponent disconnected. Check Wi-Fi and rejoin.")
+            } finally {
+                synchronized(lock) {
+                    if (peer === socket) {
+                        hasPeer = false
+                        peer = null
+                        writer = null
+                    }
+                }
+                if (active && !hostMode && !hasPeer) scheduleReconnect()
+            }
+        }
     }
 
-    // Touch Hit-Testing
-    fun isFireButtonTouched(x: Float, y: Float): Boolean =
-        hypot(x - fireBtnCenter.x, y - fireBtnCenter.y) <= btnRadius * 1.3f
+    fun send(type: String) = sendMessage(JSONObject().put("type", type))
 
-    fun isAimButtonTouched(x: Float, y: Float): Boolean =
-        hypot(x - aimBtnCenter.x, y - aimBtnCenter.y) <= btnRadius * 1.2f
+    fun sendHit(damage: Int, headshot: Boolean) {
+        sendMessage(JSONObject().put("type", "HIT").put("damage", damage).put("headshot", headshot))
+    }
 
-    fun isReloadButtonTouched(x: Float, y: Float): Boolean =
-        reloadBtnRect.contains(x, y)
+    private fun sendMessage(json: JSONObject) {
+        if (!active) return
+        try {
+            io.execute {
+                try {
+                    synchronized(lock) {
+                        val output = writer ?: return@execute
+                        output.write(json.toString())
+                        output.newLine()
+                        output.flush()
+                    }
+                } catch (error: Exception) {
+                    if (active) onStatus("Message could not be sent: ${error.localizedMessage ?: "connection lost"}")
+                }
+            }
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            if (active) onStatus("Message could not be queued: ${error.localizedMessage ?: "network is stopping"}")
+        }
+    }
+
+    private fun heartbeat() {
+        if (!active || !hasPeer) return
+        if (System.currentTimeMillis() - lastPongAt > HEARTBEAT_TIMEOUT_MS) {
+            onStatus("Opponent connection lost. Check Wi-Fi.")
+            synchronized(lock) {
+                runCatching { peer?.close() }
+                peer = null
+                writer = null
+                hasPeer = false
+            }
+            scheduleReconnect()
+            return
+        }
+        send("PING")
+    }
+
+    @Synchronized
+    private fun scheduleReconnect() {
+        if (!active || hostMode || remoteHostIp.isBlank() || hasPeer || reconnectScheduled) return
+        reconnectScheduled = true
+        try {
+            timer.schedule({
+                synchronized(this@RoomNetwork) { reconnectScheduled = false }
+                if (active && !hasPeer) connectToHost(remoteHostIp)
+            }, 2, TimeUnit.SECONDS)
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            reconnectScheduled = false
+            if (active) onStatus("Reconnect could not be scheduled: ${error.localizedMessage ?: "network is stopping"}")
+        }
+    }
+
+    @Synchronized
+    private fun startHeartbeat() {
+        if (heartbeatStarted) return
+        heartbeatStarted = true
+        timer.scheduleAtFixedRate({ heartbeat() }, 2, 2, TimeUnit.SECONDS)
+    }
+
+    private fun broadcastBeacon() {
+        var socket: DatagramSocket? = null
+        try {
+            val datagram = DatagramSocket().apply { broadcast = true }
+            socket = datagram
+            val beacon = JSONObject().put("code", roomCode).put("ip", localAddress()).put("port", PORT).toString()
+            val data = beacon.toByteArray(Charsets.UTF_8)
+            datagram.send(DatagramPacket(data, data.size, InetAddress.getByName("255.255.255.255"), DISCOVERY_PORT))
+        } catch (error: Exception) {
+            onStatus("Room discovery beacon failed: ${error.localizedMessage ?: "network unavailable"}")
+        } finally {
+            socket?.close()
+        }
+    }
+
+    private fun localAddress(): String = localWifiAddress()
+
+    override fun close() {
+        active = false
+        discoverySocket?.close()
+        runCatching { peer?.close() }
+        runCatching { server?.close() }
+        timer.shutdownNow()
+        io.shutdownNow()
+    }
+
+    companion object {
+        private const val PORT = 8988
+        private const val DISCOVERY_PORT = 8989
+        private const val MAX_LINE_LENGTH = 4096
+        private const val HEARTBEAT_TIMEOUT_MS = 8_000L
+    }
+}
+
+private fun localWifiAddress(): String = try {
+    Collections.list(NetworkInterface.getNetworkInterfaces())
+        .asSequence()
+        .filter { it.isUp && !it.isLoopback }
+        .flatMap { networkInterface ->
+            Collections.list(networkInterface.inetAddresses)
+                .asSequence()
+                .filterIsInstance<Inet4Address>()
+                .map { networkInterface.name to it }
+        }
+        .filter { (_, address) -> address.isSiteLocalAddress && !address.isLinkLocalAddress }
+        .sortedBy { (name, _) ->
+            if (name.startsWith("wlan", ignoreCase = true) || name.startsWith("ap", ignoreCase = true)) 0 else 1
+        }
+        .firstOrNull()
+        ?.second
+        ?.hostAddress ?: "unknown"
+} catch (error: Exception) {
+    android.util.Log.w("LightWars", "Could not determine the local Wi-Fi address.", error)
+    "unknown"
 }
