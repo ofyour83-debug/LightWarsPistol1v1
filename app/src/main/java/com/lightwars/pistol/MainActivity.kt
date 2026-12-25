@@ -11,8 +11,10 @@ import android.media.AudioTrack
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.*
+import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.widget.*
@@ -36,16 +38,20 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.*
 import kotlin.random.Random
 
 class MainActivity : AppCompatActivity() {
+
+    enum class MatchPhase { MARKING, PLAYING, ENDED }
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var cameraPreview: PreviewView
     private lateinit var gameOverlay: GameOverlayView
     private lateinit var lobbyLayout: LinearLayout
     private lateinit var statusText: TextView
+    private lateinit var lockHintText: TextView
 
     private lateinit var cameraExecutor: ExecutorService
     private var cameraControl: CameraControl? = null
@@ -61,13 +67,18 @@ class MainActivity : AppCompatActivity() {
     private val serviceName = "LightWarsPistolRoom"
 
     private var isHost = false
+    var matchPhase = MatchPhase.MARKING
     var isGameRunning = false
     var isRespawning = false
     var respawnCountdown = 0
 
     var myRoundsWon = 0
     var enemyRoundsWon = 0
-    private val targetRoundsToWin = 15
+    private val totalRounds = 10
+    private val targetRoundsToWin = 6
+
+    private val bodyDamage = 6
+    private val headshotDamage = 11
 
     var myHealth = 100
     var enemyHealth = 100
@@ -76,9 +87,15 @@ class MainActivity : AppCompatActivity() {
     var isReloading = false
     private var lastShotTime = 0L
 
+    private var frameCounter = 0
+    private var lastFocusTime = 0L
+
     @Volatile private var isEnemyTracked = false
-    @Volatile private var hasShownMatchStartLock = false
+    @Volatile private var isTargetLockedOnce = false
+    @Volatile private var lockedAnchorX = 0.5f
+    @Volatile private var lockedAnchorY = 0.5f
     @Volatile private var lostFrameCount = 0
+
     var smoothLeft = 0.35f
     var smoothTop = 0.15f
     var smoothRight = 0.65f
@@ -133,6 +150,7 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
             scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
         }
         rootLayout.addView(cameraPreview)
 
@@ -144,6 +162,23 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         rootLayout.addView(gameOverlay)
+
+        lockHintText = TextView(this).apply {
+            text = "LOCKING HUMAN TARGET ONCE..."
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#99000000"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(24, 10, 24, 10)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = 104 }
+        }
+        rootLayout.addView(lockHintText)
 
         lobbyLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -166,7 +201,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val instructions = TextView(this).apply {
-            text = "1. Ek dost Hotspot on kare, doosra connect kare.\n2. Match start par 1 baar Full-Body Lock Circle ban kar gayab hogi.\n3. First to 15 Rounds Wins | 3s Respawn | Head = 16 HP, Body = 9 HP!"
+            text = "1. Ek dost Hotspot on kare, doosra connect kare.\n2. Match start par 1 baar Human Lock hoga (no damage while locking).\n3. 10 Rounds | Head = 11 DMG, Body = 6 DMG (locked target only)."
             setTextColor(Color.LTGRAY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
@@ -223,15 +258,25 @@ class MainActivity : AppCompatActivity() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(cameraPreview.surfaceProvider)
-            }
+            val preview = Preview.Builder()
+                .setTargetRotation(cameraPreview.display?.rotation ?: Surface.ROTATION_0)
+                .build()
+                .also {
+                    it.setSurfaceProvider(cameraPreview.surfaceProvider)
+                }
 
+            @Suppress("DEPRECATION")
             val imageAnalyzer = ImageAnalysis.Builder()
+                .setTargetResolution(Size(640, 480))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
                 .also {
                     it.setAnalyzer(cameraExecutor) { imageProxy ->
+                        frameCounter++
+                        if (frameCounter % 3 != 0) {
+                            imageProxy.close()
+                            return@setAnalyzer
+                        }
                         detectHumanPose(imageProxy)
                     }
                 }
@@ -242,10 +287,26 @@ class MainActivity : AppCompatActivity() {
                 val camera = cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageAnalyzer)
                 cameraControl = camera.cameraControl
                 cameraControl?.enableTorch(false)
+                triggerCenterAutoFocus()
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun triggerCenterAutoFocus() {
+        val now = System.currentTimeMillis()
+        if (now - lastFocusTime < 2500L) return
+        if (cameraPreview.width <= 0 || cameraPreview.height <= 0) return
+        lastFocusTime = now
+        val point = cameraPreview.meteringPointFactory.createPoint(
+            cameraPreview.width / 2f,
+            cameraPreview.height / 2f
+        )
+        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
+            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+            .build()
+        cameraControl?.startFocusAndMetering(action)
     }
 
     @OptIn(ExperimentalGetImage::class)
@@ -295,32 +356,45 @@ class MainActivity : AppCompatActivity() {
                         val rawHeadX = (nose!!.position.x / imgW).coerceIn(0f, 1f)
                         val rawHeadY = (nose.position.y / imgH).coerceIn(0f, 1f)
 
-                        if (!isEnemyTracked) {
-                            smoothLeft = rawLeft
-                            smoothTop = rawTop
-                            smoothRight = rawRight
-                            smoothBottom = rawBottom
-                            smoothHeadX = rawHeadX
-                            smoothHeadY = rawHeadY
-                            isEnemyTracked = true
+                        val centerX = (rawLeft + rawRight) / 2f
+                        val centerY = (rawTop + rawBottom) / 2f
 
-                            if (isGameRunning && !hasShownMatchStartLock) {
-                                hasShownMatchStartLock = true
+                        val matchesLockedSubject = !isTargetLockedOnce ||
+                            hypot(centerX - lockedAnchorX, centerY - lockedAnchorY) < 0.42f
+
+                        if (matchesLockedSubject) {
+                            if (!isEnemyTracked) {
+                                smoothLeft = rawLeft
+                                smoothTop = rawTop
+                                smoothRight = rawRight
+                                smoothBottom = rawBottom
+                                smoothHeadX = rawHeadX
+                                smoothHeadY = rawHeadY
+                                isEnemyTracked = true
+                            } else {
+                                val alpha = 0.28f
+                                smoothLeft += (rawLeft - smoothLeft) * alpha
+                                smoothTop += (rawTop - smoothTop) * alpha
+                                smoothRight += (rawRight - smoothRight) * alpha
+                                smoothBottom += (rawBottom - smoothBottom) * alpha
+                                smoothHeadX += (rawHeadX - smoothHeadX) * alpha
+                                smoothHeadY += (rawHeadY - smoothHeadY) * alpha
+                            }
+                            lostFrameCount = 0
+
+                            if (matchPhase == MatchPhase.MARKING && !isTargetLockedOnce) {
+                                isTargetLockedOnce = true
+                                lockedAnchorX = (smoothLeft + smoothRight) / 2f
+                                lockedAnchorY = (smoothTop + smoothBottom) / 2f
+                                matchPhase = MatchPhase.PLAYING
                                 mainHandler.post {
+                                    lockHintText.visibility = View.GONE
                                     gameOverlay.triggerMatchStartLockPulse()
                                     playLockBeepSound()
                                 }
                             }
-                        } else {
-                            val alpha = 0.28f
-                            smoothLeft += (rawLeft - smoothLeft) * alpha
-                            smoothTop += (rawTop - smoothTop) * alpha
-                            smoothRight += (rawRight - smoothRight) * alpha
-                            smoothBottom += (rawBottom - smoothBottom) * alpha
-                            smoothHeadX += (rawHeadX - smoothHeadX) * alpha
-                            smoothHeadY += (rawHeadY - smoothHeadY) * alpha
+                            triggerCenterAutoFocus()
                         }
-                        lostFrameCount = 0
                     }
                 } else {
                     lostFrameCount++
@@ -333,7 +407,9 @@ class MainActivity : AppCompatActivity() {
             }
             .addOnCompleteListener {
                 imageProxy.close()
-                mainHandler.post { gameOverlay.invalidate() }
+                if (isGameRunning) {
+                    mainHandler.post { gameOverlay.invalidate() }
+                }
             }
     }
 
@@ -345,11 +421,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playRealGunshotSound() {
-        playTone(0.18) { t ->
-            val envelope = exp(-t * 28.0)
-            val punch = sin(2.0 * PI * (145.0 * exp(-t * 16.0)) * t) * 0.72
-            val crack = (Random.nextDouble() * 2.0 - 1.0) * 0.88
-            (punch + crack) * envelope
+        playTone(0.28) { t ->
+            val subFreq = 68.0 * exp(-t * 9.5) + 34.0
+            val subBoom = sin(2.0 * PI * subFreq * t) * exp(-t * 14.0) * 1.15
+
+            val punchFreq = 190.0 * exp(-t * 18.0) + 55.0
+            val midPunch = sin(2.0 * PI * punchFreq * t) * exp(-t * 24.0) * 0.85
+
+            val noise = Random.nextDouble() * 2.0 - 1.0
+            val crack = noise * exp(-t * 36.0) * 0.95
+
+            val tail = (Random.nextDouble() * 2.0 - 1.0) * exp(-t * 11.0) * 0.14
+
+            val slideClick = if (t in 0.19..0.24) {
+                val lt = t - 0.19
+                sin(2.0 * PI * 2400.0 * lt) * exp(-lt * 120.0) * 0.25
+            } else 0.0
+
+            ((subBoom + midPunch + crack + tail + slideClick) * 0.78).coerceIn(-1.0, 1.0)
         }
     }
 
@@ -488,8 +577,8 @@ class MainActivity : AppCompatActivity() {
         mainHandler.post {
             when {
                 msg.startsWith("HIT:") -> {
-                    if (isGameRunning && !isRespawning) {
-                        val dmg = msg.removePrefix("HIT:").toIntOrNull() ?: 9
+                    if (matchPhase == MatchPhase.PLAYING && isGameRunning && !isRespawning) {
+                        val dmg = msg.removePrefix("HIT:").toIntOrNull() ?: bodyDamage
                         myHealth = (myHealth - dmg).coerceAtLeast(0)
                         playRealGunshotSound()
                         gameOverlay.triggerDamageFlash()
@@ -513,16 +602,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleRoundEnd(wonRound: Boolean) {
-        if (myRoundsWon >= targetRoundsToWin) {
+        val roundsPlayed = myRoundsWon + enemyRoundsWon
+        if (roundsPlayed >= totalRounds || myRoundsWon >= targetRoundsToWin || enemyRoundsWon >= targetRoundsToWin) {
             isGameRunning = false
             isRespawning = false
-            gameOverlay.showEndResult("MATCH VICTORY! ($myRoundsWon - $enemyRoundsWon)")
-            return
-        }
-        if (enemyRoundsWon >= targetRoundsToWin) {
-            isGameRunning = false
-            isRespawning = false
-            gameOverlay.showEndResult("MATCH LOST! ($myRoundsWon - $enemyRoundsWon)")
+            matchPhase = MatchPhase.ENDED
+            lockHintText.visibility = View.GONE
+            val resultText = if (myRoundsWon >= enemyRoundsWon) {
+                "MATCH VICTORY! ($myRoundsWon - $enemyRoundsWon)"
+            } else {
+                "MATCH LOST! ($myRoundsWon - $enemyRoundsWon)"
+            }
+            gameOverlay.showEndResult(resultText)
             return
         }
 
@@ -558,8 +649,11 @@ class MainActivity : AppCompatActivity() {
         isReloading = false
         isRespawning = false
         isGameRunning = true
+        matchPhase = MatchPhase.MARKING
         isEnemyTracked = false
-        hasShownMatchStartLock = false
+        isTargetLockedOnce = false
+        lostFrameCount = 0
+        lockHintText.visibility = View.VISIBLE
         gameOverlay.roundStatusBanner = null
         gameOverlay.endBannerText = null
         cameraControl?.enableTorch(false)
@@ -585,30 +679,31 @@ class MainActivity : AppCompatActivity() {
         val aimX = w / 2f
         val aimY = h / 2f
 
-        if (isEnemyTracked && w > 0 && h > 0) {
-            val hx = smoothHeadX * w
-            val hy = smoothHeadY * h
-            val bLeft = smoothLeft * w
-            val bTop = smoothTop * h
-            val bRight = smoothRight * w
-            val bBottom = smoothBottom * h
+        if (matchPhase != MatchPhase.PLAYING || !isTargetLockedOnce || !isEnemyTracked || w <= 0f || h <= 0f) {
+            gameOverlay.triggerGunFireEffect(aimX, aimY)
+            if (ammo == 0) onReloadClicked()
+            gameOverlay.invalidate()
+            return
+        }
 
-            val headDist = hypot(aimX - hx, aimY - hy)
-            if (headDist <= 68f) {
-                val dmg = 16
-                enemyHealth = (enemyHealth - dmg).coerceAtLeast(0)
-                sendNet("HIT:$dmg")
-                gameOverlay.triggerGunFireEffect(hx, hy)
-                gameOverlay.triggerHitMarker(hx, hy, isHeadshot = true)
-            } else if (aimX in bLeft..bRight && aimY in bTop..bBottom) {
-                val dmg = 9
-                enemyHealth = (enemyHealth - dmg).coerceAtLeast(0)
-                sendNet("HIT:$dmg")
-                gameOverlay.triggerGunFireEffect(aimX, aimY)
-                gameOverlay.triggerHitMarker(aimX, aimY, isHeadshot = false)
-            } else {
-                gameOverlay.triggerGunFireEffect(aimX, aimY)
-            }
+        val hx = smoothHeadX * w
+        val hy = smoothHeadY * h
+        val bLeft = smoothLeft * w
+        val bTop = smoothTop * h
+        val bRight = smoothRight * w
+        val bBottom = smoothBottom * h
+
+        val headDist = hypot(aimX - hx, aimY - hy)
+        if (headDist <= 68f) {
+            enemyHealth = (enemyHealth - headshotDamage).coerceAtLeast(0)
+            sendNet("HIT:$headshotDamage")
+            gameOverlay.triggerGunFireEffect(hx, hy)
+            gameOverlay.triggerHitMarker(hx, hy, isHeadshot = true)
+        } else if (aimX in bLeft..bRight && aimY in bTop..bBottom) {
+            enemyHealth = (enemyHealth - bodyDamage).coerceAtLeast(0)
+            sendNet("HIT:$bodyDamage")
+            gameOverlay.triggerGunFireEffect(aimX, aimY)
+            gameOverlay.triggerHitMarker(aimX, aimY, isHeadshot = false)
         } else {
             gameOverlay.triggerGunFireEffect(aimX, aimY)
         }
