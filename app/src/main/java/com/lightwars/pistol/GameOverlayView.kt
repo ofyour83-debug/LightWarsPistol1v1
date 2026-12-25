@@ -30,6 +30,7 @@ class GameOverlayView(context: Context) : View(context) {
     private var hudKickY = 0f
 
     private var isAiming = false
+    var isManualLocked = false
 
     var roundStatusBanner: String? = null
     var endBannerText: String? = null
@@ -41,6 +42,7 @@ class GameOverlayView(context: Context) : View(context) {
     private var aimBtnRadius = 58f
 
     private val reloadBtnRect = RectF()
+    private val lockBtnRect = RectF()
     private val rematchBtnRect = RectF()
 
     fun triggerMatchStartLockPulse() {
@@ -49,11 +51,12 @@ class GameOverlayView(context: Context) : View(context) {
     }
 
     fun triggerGunFireEffect(endX: Float, endY: Float) {
+        if (isManualLocked) return
         muzzleFlashAlpha = 255
-        recoilKickY = 42f
-        recoilBack = 0.08f
-        recoilTilt = if (isAiming) 9f else 15f
-        hudKickY = if (isAiming) 3f else 5f
+        recoilKickY = 54f
+        recoilBack = 0.11f
+        recoilTilt = if (isAiming) 11f else 18f
+        hudKickY = if (isAiming) 4f else 6f
         invalidate()
     }
 
@@ -130,23 +133,40 @@ class GameOverlayView(context: Context) : View(context) {
             (sin(System.currentTimeMillis() / 240.0) * 3.5).toFloat()
         } else 0f
 
-        val aimLiftY = if (isAiming) -h * 0.045f else 0f
-        val baseScale = if (isAiming) 0.57f else 0.53f
-        val gunH = h * (baseScale - recoilBack).coerceAtLeast(0.36f)
-        val gunW = gunH * 1.14f
-        val gunLeft = cx - gunW / 2f
-        val gunTop = h - gunH + 26f - recoilKickY + bobY + aimLiftY
+        val aimLiftY = if (isAiming) -h * 0.06f else 0f
+        val baseScale = if (isAiming) 0.74f else 0.68f
+        val gunH = h * (baseScale - recoilBack).coerceAtLeast(0.46f)
+        val gunW = gunH * 1.18f
+        val gunLeft = cx - gunW * 0.44f
+        val gunTop = h - gunH + 54f - recoilKickY + bobY + aimLiftY
 
         pistolBitmap?.let { bmp ->
             canvas.save()
-            canvas.rotate(-recoilTilt, cx, h - 8f)
+            val pivotX = gunLeft + gunW * 0.52f
+            val pivotY = h - 10f
+            canvas.rotate(-recoilTilt, pivotX, pivotY)
+
             val destRect = RectF(gunLeft, gunTop, gunLeft + gunW, gunTop + gunH)
+            canvas.saveLayer(destRect, null)
             canvas.drawBitmap(bmp, null, destRect, null)
 
+            // Bottom soft fade to hide sharp wrist/edge cut
+            val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            fadePaint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            fadePaint.shader = LinearGradient(
+                0f, gunTop + gunH * 0.72f,
+                0f, gunTop + gunH,
+                intArrayOf(Color.BLACK, Color.TRANSPARENT),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(destRect, fadePaint)
+            canvas.restore()
+
             if (muzzleFlashAlpha > 0) {
-                val muzzleX = cx
-                val muzzleY = gunTop + gunH * 0.12f
-                val flashRadius = 34f * (muzzleFlashAlpha / 255f) + 10f
+                val muzzleX = gunLeft + gunW * 0.47f
+                val muzzleY = gunTop + gunH * 0.14f
+                val flashRadius = 42f * (muzzleFlashAlpha / 255f) + 12f
                 val grad = RadialGradient(
                     muzzleX, muzzleY, flashRadius,
                     intArrayOf(
@@ -167,9 +187,9 @@ class GameOverlayView(context: Context) : View(context) {
         }
 
         if (recoilKickY > 0f || recoilBack > 0f || recoilTilt > 0f || muzzleFlashAlpha > 0 || hudKickY > 0f) {
-            recoilKickY = (recoilKickY - 6.5f).coerceAtLeast(0f)
-            recoilBack = (recoilBack - 0.013f).coerceAtLeast(0f)
-            recoilTilt = (recoilTilt - 2.3f).coerceAtLeast(0f)
+            recoilKickY = (recoilKickY - 7.5f).coerceAtLeast(0f)
+            recoilBack = (recoilBack - 0.016f).coerceAtLeast(0f)
+            recoilTilt = (recoilTilt - 2.8f).coerceAtLeast(0f)
             hudKickY = (hudKickY - 1.2f).coerceAtLeast(0f)
             postInvalidateDelayed(16)
         }
@@ -249,17 +269,18 @@ class GameOverlayView(context: Context) : View(context) {
         fireBtnRadius = min(w, h) * 0.102f
         fireBtnCenter.set(w - fireBtnRadius - 44f, h - fireBtnRadius - 40f)
         paint.style = Paint.Style.FILL
-        paint.color = Color.argb(42, 0, 0, 0)
+        paint.color = if (isManualLocked) Color.argb(95, 255, 70, 70) else Color.argb(42, 0, 0, 0)
         canvas.drawCircle(fireBtnCenter.x, fireBtnCenter.y, fireBtnRadius, paint)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 3f
-        paint.color = Color.argb(220, 255, 255, 255)
+        paint.color = if (isManualLocked) Color.argb(240, 255, 90, 90) else Color.argb(220, 255, 255, 255)
         canvas.drawCircle(fireBtnCenter.x, fireBtnCenter.y, fireBtnRadius, paint)
         paint.style = Paint.Style.FILL
         paint.textSize = 23f
         paint.color = Color.argb(240, 255, 255, 255)
-        val fireTw = paint.measureText("FIRE")
-        canvas.drawText("FIRE", fireBtnCenter.x - fireTw / 2f, fireBtnCenter.y + 8f, paint)
+        val fireLabel = if (isManualLocked) "LOCKED" else "FIRE"
+        val fireTw = paint.measureText(fireLabel)
+        canvas.drawText(fireLabel, fireBtnCenter.x - fireTw / 2f, fireBtnCenter.y + 8f, paint)
 
         val rW = 104f
         val rH = 38f
@@ -280,6 +301,25 @@ class GameOverlayView(context: Context) : View(context) {
         paint.textSize = 17f
         val relTw = paint.measureText("RELOAD")
         canvas.drawText("RELOAD", reloadBtnRect.centerX() - relTw / 2f, reloadBtnRect.centerY() + 6f, paint)
+
+        lockBtnRect.set(
+            aimBtnCenter.x - rW / 2f,
+            aimBtnCenter.y - aimBtnRadius - rH - 16f,
+            aimBtnCenter.x + rW / 2f,
+            aimBtnCenter.y - aimBtnRadius - 16f
+        )
+        paint.style = Paint.Style.FILL
+        paint.color = if (isManualLocked) Color.argb(120, 220, 50, 50) else Color.argb(55, 0, 0, 0)
+        canvas.drawRoundRect(lockBtnRect, 18f, 18f, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2f
+        paint.color = Color.argb(190, 255, 255, 255)
+        canvas.drawRoundRect(lockBtnRect, 18f, 18f, paint)
+        paint.style = Paint.Style.FILL
+        paint.textSize = 17f
+        val lockLabel = if (isManualLocked) "UNLOCK" else "LOCK"
+        val lockTw = paint.measureText(lockLabel)
+        canvas.drawText(lockLabel, lockBtnRect.centerX() - lockTw / 2f, lockBtnRect.centerY() + 6f, paint)
 
         if (damageFlashAlpha > 0) {
             paint.style = Paint.Style.FILL
@@ -340,8 +380,15 @@ class GameOverlayView(context: Context) : View(context) {
                 act.onRematchClicked()
                 return true
             }
+            if (lockBtnRect.contains(x, y)) {
+                isManualLocked = !isManualLocked
+                invalidate()
+                return true
+            }
             if (isInsideCircle(x, y, fireBtnCenter, fireBtnRadius)) {
-                act.onFireClicked()
+                if (!isManualLocked) {
+                    act.onFireClicked()
+                }
                 return true
             }
             if (isInsideCircle(x, y, aimBtnCenter, aimBtnRadius)) {
