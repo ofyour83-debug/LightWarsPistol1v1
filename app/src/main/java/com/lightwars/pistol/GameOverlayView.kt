@@ -110,10 +110,10 @@ class GameOverlayView(context: Context) : View(context) {
     fun triggerGunFireEffect(endX: Float, endY: Float) {
         if (isManualLocked) return
         muzzleFlashAlpha = 255
-        recoilKickY = if (isAiming) 46f else 68f
-        recoilBack = if (isAiming) 0.09f else 0.14f
-        recoilTilt = if (isAiming) 12f else 21f
-        hudKickY = if (isAiming) 4f else 7f
+        recoilKickY = if (isAiming) 32f else 48f
+        recoilBack = if (isAiming) 0.05f else 0.08f
+        recoilTilt = if (isAiming) 10f else 17f
+        hudKickY = if (isAiming) 4f else 6f
         invalidate()
     }
 
@@ -210,21 +210,21 @@ class GameOverlayView(context: Context) : View(context) {
                 reloadProgress < 0.72f -> 1f
                 else -> 1f - ((reloadProgress - 0.72f) / 0.28f)
             }.coerceIn(0f, 1f)
-            reloadDropY = h * 0.24f * curve
-            reloadTiltDeg = -28f * curve
+            reloadDropY = h * 0.20f * curve
+            reloadTiltDeg = -26f * curve
             postInvalidateDelayed(16)
         }
 
         val bobY = if (act.isGameRunning && !act.isRespawning && !act.isReloading) {
-            (sin(now / 240.0) * 3.5).toFloat()
+            (sin(now / 240.0) * 3.0).toFloat()
         } else 0f
 
-        val aimLiftY = if (isAiming) -h * 0.08f else 0f
-        val baseScale = if (isAiming) 1.04f else 0.94f
-        val gunH = h * (baseScale - recoilBack).coerceAtLeast(0.68f)
-        val gunW = gunH * 1.38f
+        val aimLiftY = if (isAiming) -h * 0.04f else 0f
+        val baseScale = if (isAiming) 0.62f else 0.54f
+        val gunH = h * (baseScale - recoilBack).coerceAtLeast(0.40f)
+        val gunW = gunH * 1.05f
         val gunLeft = cx - gunW * 0.50f
-        val gunTop = h - gunH + 16f - recoilKickY + bobY + aimLiftY + reloadDropY
+        val gunTop = h - gunH + 24f - recoilKickY + bobY + aimLiftY + reloadDropY
 
         pistolBitmap?.let { bmp ->
             canvas.save()
@@ -239,7 +239,7 @@ class GameOverlayView(context: Context) : View(context) {
             val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
             fadePaint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
             fadePaint.shader = LinearGradient(
-                0f, gunTop + gunH * 0.84f,
+                0f, gunTop + gunH * 0.90f,
                 0f, gunTop + gunH,
                 intArrayOf(Color.BLACK, Color.TRANSPARENT),
                 null,
@@ -250,8 +250,8 @@ class GameOverlayView(context: Context) : View(context) {
 
             if (muzzleFlashAlpha > 0 && !act.isReloading) {
                 val muzzleX = gunLeft + gunW * 0.49f
-                val muzzleY = gunTop + gunH * 0.13f
-                val flashRadius = 46f * (muzzleFlashAlpha / 255f) + 14f
+                val muzzleY = gunTop + gunH * 0.14f
+                val flashRadius = 38f * (muzzleFlashAlpha / 255f) + 10f
                 val grad = RadialGradient(
                     muzzleX, muzzleY, flashRadius,
                     intArrayOf(
