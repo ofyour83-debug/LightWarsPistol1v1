@@ -10,7 +10,7 @@ import kotlin.math.sin
 
 class GameOverlayView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val pistolBitmap: Bitmap? = BitmapFactory.decodeResource(resources, R.drawable.image_a55cb443)
+    private val pistolBitmap: Bitmap? = loadPistolBitmap()
 
     private var lockPulseStartTime = 0L
     private val lockPulseDurationMs = 700L
@@ -29,6 +29,10 @@ class GameOverlayView(context: Context) : View(context) {
     private var recoilTilt = 0f
     private var hudKickY = 0f
 
+    private var reloadStartTime = 0L
+    private var reloadDurationMs = 1250L
+    private var isReloadAnimActive = false
+
     private var isAiming = false
     var isManualLocked = false
 
@@ -45,6 +49,59 @@ class GameOverlayView(context: Context) : View(context) {
     private val lockBtnRect = RectF()
     private val rematchBtnRect = RectF()
 
+    private fun loadPistolBitmap(): Bitmap? {
+        val resId = resources.getIdentifier("pistol_ads", "drawable", context.packageName)
+        val raw = if (resId != 0) {
+            BitmapFactory.decodeResource(resources, resId)
+        } else {
+            @Suppress("DEPRECATION")
+            val fallbackId = resources.getIdentifier("image_a55cb443", "drawable", context.packageName)
+            if (fallbackId != 0) BitmapFactory.decodeResource(resources, fallbackId) else null
+        } ?: return null
+
+        return removeGreenScreenIfPresent(raw)
+    }
+
+    private fun removeGreenScreenIfPresent(src: Bitmap): Bitmap {
+        val argb = src.copy(Bitmap.Config.ARGB_8888, true)
+        val w = argb.width
+        val h = argb.height
+        val pixels = IntArray(w * h)
+        argb.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        var greenCount = 0
+        val sampleStep = max(1, (w * h) / 2000)
+        var sampled = 0
+        for (i in pixels.indices step sampleStep) {
+            val c = pixels[i]
+            val r = Color.red(c)
+            val g = Color.green(c)
+            val b = Color.blue(c)
+            sampled++
+            if (g - r > 45 && g - b > 45 && g > 90) greenCount++
+        }
+
+        if (sampled == 0 || greenCount.toFloat() / sampled < 0.08f) {
+            return argb
+        }
+
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val r = Color.red(c)
+            val g = Color.green(c)
+            val b = Color.blue(c)
+            val diff = g - max(r, b)
+            if (diff > 55 && g > 85) {
+                pixels[i] = Color.TRANSPARENT
+            } else if (diff > 20 && g > 70) {
+                val alpha = ((1f - (diff - 20f) / 35f) * 255f).toInt().coerceIn(0, 255)
+                pixels[i] = Color.argb(alpha, r, min(g, max(r, b)), b)
+            }
+        }
+        argb.setPixels(pixels, 0, w, 0, 0, w, h)
+        return argb
+    }
+
     fun triggerMatchStartLockPulse() {
         lockPulseStartTime = System.currentTimeMillis()
         invalidate()
@@ -53,10 +110,17 @@ class GameOverlayView(context: Context) : View(context) {
     fun triggerGunFireEffect(endX: Float, endY: Float) {
         if (isManualLocked) return
         muzzleFlashAlpha = 255
-        recoilKickY = 54f
-        recoilBack = 0.11f
-        recoilTilt = if (isAiming) 11f else 18f
-        hudKickY = if (isAiming) 4f else 6f
+        recoilKickY = if (isAiming) 46f else 68f
+        recoilBack = if (isAiming) 0.09f else 0.14f
+        recoilTilt = if (isAiming) 12f else 21f
+        hudKickY = if (isAiming) 4f else 7f
+        invalidate()
+    }
+
+    fun triggerReloadAnimation(durationMs: Long = 1250L) {
+        reloadStartTime = System.currentTimeMillis()
+        reloadDurationMs = durationMs.coerceAtLeast(300L)
+        isReloadAnimActive = true
         invalidate()
     }
 
@@ -86,7 +150,14 @@ class GameOverlayView(context: Context) : View(context) {
         val cx = w / 2f
         val cy = h / 2f
 
-        val elapsedLock = System.currentTimeMillis() - lockPulseStartTime
+        val now = System.currentTimeMillis()
+        if (act.isReloading && !isReloadAnimActive) {
+            triggerReloadAnimation(1250L)
+        } else if (!act.isReloading) {
+            isReloadAnimActive = false
+        }
+
+        val elapsedLock = now - lockPulseStartTime
         if (lockPulseStartTime > 0L && elapsedLock in 0..lockPulseDurationMs && act.isGameRunning) {
             val progress = elapsedLock.toFloat() / lockPulseDurationMs.toFloat()
             val alpha = ((1f - progress) * 255f).toInt().coerceIn(0, 255)
@@ -129,32 +200,46 @@ class GameOverlayView(context: Context) : View(context) {
             postInvalidateDelayed(16)
         }
 
-        val bobY = if (act.isGameRunning && !act.isRespawning) {
-            (sin(System.currentTimeMillis() / 240.0) * 3.5).toFloat()
+        var reloadDropY = 0f
+        var reloadTiltDeg = 0f
+        var reloadProgress = 0f
+        if (isReloadAnimActive && act.isReloading) {
+            reloadProgress = ((now - reloadStartTime).toFloat() / reloadDurationMs.toFloat()).coerceIn(0f, 1f)
+            val curve = when {
+                reloadProgress < 0.25f -> reloadProgress / 0.25f
+                reloadProgress < 0.72f -> 1f
+                else -> 1f - ((reloadProgress - 0.72f) / 0.28f)
+            }.coerceIn(0f, 1f)
+            reloadDropY = h * 0.24f * curve
+            reloadTiltDeg = -28f * curve
+            postInvalidateDelayed(16)
+        }
+
+        val bobY = if (act.isGameRunning && !act.isRespawning && !act.isReloading) {
+            (sin(now / 240.0) * 3.5).toFloat()
         } else 0f
 
-        val aimLiftY = if (isAiming) -h * 0.06f else 0f
-        val baseScale = if (isAiming) 0.74f else 0.68f
-        val gunH = h * (baseScale - recoilBack).coerceAtLeast(0.46f)
-        val gunW = gunH * 1.18f
-        val gunLeft = cx - gunW * 0.44f
-        val gunTop = h - gunH + 54f - recoilKickY + bobY + aimLiftY
+        val aimLiftY = if (isAiming) -h * 0.08f else 0f
+        val baseScale = if (isAiming) 1.04f else 0.94f
+        val gunH = h * (baseScale - recoilBack).coerceAtLeast(0.68f)
+        val gunW = gunH * 1.38f
+        val gunLeft = cx - gunW * 0.50f
+        val gunTop = h - gunH + 16f - recoilKickY + bobY + aimLiftY + reloadDropY
 
         pistolBitmap?.let { bmp ->
             canvas.save()
             val pivotX = gunLeft + gunW * 0.52f
-            val pivotY = h - 10f
-            canvas.rotate(-recoilTilt, pivotX, pivotY)
+            val pivotY = h - 8f
+            canvas.rotate(-recoilTilt + reloadTiltDeg, pivotX, pivotY)
 
             val destRect = RectF(gunLeft, gunTop, gunLeft + gunW, gunTop + gunH)
             canvas.saveLayer(destRect, null)
             canvas.drawBitmap(bmp, null, destRect, null)
 
-            // Bottom soft fade to hide sharp wrist/edge cut
             val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
             fadePaint.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
             fadePaint.shader = LinearGradient(
-                0f, gunTop + gunH * 0.72f,
+                0f, gunTop + gunH * 0.84f,
                 0f, gunTop + gunH,
                 intArrayOf(Color.BLACK, Color.TRANSPARENT),
                 null,
@@ -163,10 +248,10 @@ class GameOverlayView(context: Context) : View(context) {
             canvas.drawRect(destRect, fadePaint)
             canvas.restore()
 
-            if (muzzleFlashAlpha > 0) {
-                val muzzleX = gunLeft + gunW * 0.47f
-                val muzzleY = gunTop + gunH * 0.14f
-                val flashRadius = 42f * (muzzleFlashAlpha / 255f) + 12f
+            if (muzzleFlashAlpha > 0 && !act.isReloading) {
+                val muzzleX = gunLeft + gunW * 0.49f
+                val muzzleY = gunTop + gunH * 0.13f
+                val flashRadius = 46f * (muzzleFlashAlpha / 255f) + 14f
                 val grad = RadialGradient(
                     muzzleX, muzzleY, flashRadius,
                     intArrayOf(
@@ -181,16 +266,33 @@ class GameOverlayView(context: Context) : View(context) {
                 paint.shader = grad
                 canvas.drawCircle(muzzleX, muzzleY, flashRadius, paint)
                 paint.shader = null
-                muzzleFlashAlpha = (muzzleFlashAlpha - 80).coerceAtLeast(0)
+                muzzleFlashAlpha = (muzzleFlashAlpha - 85).coerceAtLeast(0)
             }
             canvas.restore()
         }
 
+        if (isReloadAnimActive && act.isReloading) {
+            val pBarW = 220f
+            val pBarH = 10f
+            val pLeft = cx - pBarW / 2f
+            val pTop = cy + 95f
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(130, 0, 0, 0)
+            canvas.drawRoundRect(RectF(pLeft, pTop, pLeft + pBarW, pTop + pBarH), 6f, 6f, paint)
+            paint.color = Color.argb(240, 255, 215, 0)
+            canvas.drawRoundRect(RectF(pLeft, pTop, pLeft + pBarW * reloadProgress, pTop + pBarH), 6f, 6f, paint)
+
+            paint.textSize = 20f
+            val label = "RELOADING..."
+            val lw = paint.measureText(label)
+            canvas.drawText(label, cx - lw / 2f, pTop - 10f, paint)
+        }
+
         if (recoilKickY > 0f || recoilBack > 0f || recoilTilt > 0f || muzzleFlashAlpha > 0 || hudKickY > 0f) {
-            recoilKickY = (recoilKickY - 7.5f).coerceAtLeast(0f)
-            recoilBack = (recoilBack - 0.016f).coerceAtLeast(0f)
-            recoilTilt = (recoilTilt - 2.8f).coerceAtLeast(0f)
-            hudKickY = (hudKickY - 1.2f).coerceAtLeast(0f)
+            recoilKickY = (recoilKickY - 10.5f).coerceAtLeast(0f)
+            recoilBack = (recoilBack - 0.022f).coerceAtLeast(0f)
+            recoilTilt = (recoilTilt - 3.8f).coerceAtLeast(0f)
+            hudKickY = (hudKickY - 1.5f).coerceAtLeast(0f)
             postInvalidateDelayed(16)
         }
 
@@ -269,7 +371,11 @@ class GameOverlayView(context: Context) : View(context) {
         fireBtnRadius = min(w, h) * 0.102f
         fireBtnCenter.set(w - fireBtnRadius - 44f, h - fireBtnRadius - 40f)
         paint.style = Paint.Style.FILL
-        paint.color = if (isManualLocked) Color.argb(95, 255, 70, 70) else Color.argb(42, 0, 0, 0)
+        paint.color = when {
+            isManualLocked -> Color.argb(95, 255, 70, 70)
+            act.isReloading -> Color.argb(75, 255, 200, 50)
+            else -> Color.argb(42, 0, 0, 0)
+        }
         canvas.drawCircle(fireBtnCenter.x, fireBtnCenter.y, fireBtnRadius, paint)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 3f
@@ -278,7 +384,11 @@ class GameOverlayView(context: Context) : View(context) {
         paint.style = Paint.Style.FILL
         paint.textSize = 23f
         paint.color = Color.argb(240, 255, 255, 255)
-        val fireLabel = if (isManualLocked) "LOCKED" else "FIRE"
+        val fireLabel = when {
+            isManualLocked -> "LOCKED"
+            act.isReloading -> "RELOAD"
+            else -> "FIRE"
+        }
         val fireTw = paint.measureText(fireLabel)
         canvas.drawText(fireLabel, fireBtnCenter.x - fireTw / 2f, fireBtnCenter.y + 8f, paint)
 
@@ -291,7 +401,7 @@ class GameOverlayView(context: Context) : View(context) {
             fireBtnCenter.y - fireBtnRadius - 16f
         )
         paint.style = Paint.Style.FILL
-        paint.color = Color.argb(55, 0, 0, 0)
+        paint.color = if (act.isReloading) Color.argb(120, 255, 190, 0) else Color.argb(55, 0, 0, 0)
         canvas.drawRoundRect(reloadBtnRect, 18f, 18f, paint)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = 2f
@@ -299,8 +409,9 @@ class GameOverlayView(context: Context) : View(context) {
         canvas.drawRoundRect(reloadBtnRect, 18f, 18f, paint)
         paint.style = Paint.Style.FILL
         paint.textSize = 17f
-        val relTw = paint.measureText("RELOAD")
-        canvas.drawText("RELOAD", reloadBtnRect.centerX() - relTw / 2f, reloadBtnRect.centerY() + 6f, paint)
+        val relLabel = if (act.isReloading) "RELOADING" else "RELOAD"
+        val relTw = paint.measureText(relLabel)
+        canvas.drawText(relLabel, reloadBtnRect.centerX() - relTw / 2f, reloadBtnRect.centerY() + 6f, paint)
 
         lockBtnRect.set(
             aimBtnCenter.x - rW / 2f,
