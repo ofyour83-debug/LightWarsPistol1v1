@@ -8,7 +8,7 @@ import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.media.MediaPlayer
+import android.media.SoundPool
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.*
@@ -73,7 +73,9 @@ class MainActivity : AppCompatActivity() {
     private var isSoloMode = false
 
     private val activeAudioTracks: MutableList<AudioTrack> = Collections.synchronizedList(mutableListOf())
-    private var gunshotPlayer: MediaPlayer? = null
+    private var soundPool: SoundPool? = null
+    private var gunshotSoundId: Int = 0
+    private var gunshotLoaded = false
     @Volatile private var isDestroyed = false
 
     private var isHost = false
@@ -120,6 +122,8 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
 
+        initSoundPool()
+
         val options = PoseDetectorOptions.Builder()
             .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
             .build()
@@ -132,6 +136,29 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 101)
         } else {
             startCamera()
+        }
+    }
+
+    private fun initSoundPool() {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_GAME)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
+        soundPool = SoundPool.Builder()
+            .setMaxStreams(8)
+            .setAudioAttributes(attrs)
+            .build().apply {
+                setOnLoadCompleteListener { _, sampleId, status ->
+                    if (status == 0 && sampleId == gunshotSoundId) {
+                        gunshotLoaded = true
+                    }
+                }
+            }
+
+        val resId = resources.getIdentifier("gunshot_punch", "raw", packageName)
+        if (resId != 0) {
+            gunshotSoundId = soundPool?.load(this, resId, 1) ?: 0
         }
     }
 
@@ -433,39 +460,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun playRealGunshotSound() {
         if (isDestroyed) return
-        try {
-            val resId = resources.getIdentifier("gunshot_punch", "raw", packageName)
-            if (resId != 0) {
-                gunshotPlayer?.release()
-                gunshotPlayer = MediaPlayer.create(this, resId)?.apply {
-                    setOnCompletionListener { mp ->
-                        mp.release()
-                        if (gunshotPlayer === mp) gunshotPlayer = null
-                    }
-                    start()
-                }
-                return
-            }
-        } catch (_: Exception) {}
+        val pool = soundPool
+        if (pool != null && gunshotLoaded && gunshotSoundId != 0) {
+            val pitch = Random.nextFloat() * 0.06f + 0.97f
+            pool.play(gunshotSoundId, 1.0f, 1.0f, 1, 0, pitch)
+            return
+        }
 
-        playTone(0.28) { t ->
+        playTone(0.22) { t ->
             val subFreq = 68.0 * exp(-t * 9.5) + 34.0
             val subBoom = sin(2.0 * PI * subFreq * t) * exp(-t * 14.0) * 1.15
-
             val punchFreq = 190.0 * exp(-t * 18.0) + 55.0
             val midPunch = sin(2.0 * PI * punchFreq * t) * exp(-t * 24.0) * 0.85
-
             val noise = Random.nextDouble() * 2.0 - 1.0
             val crack = noise * exp(-t * 36.0) * 0.95
-
-            val tail = (Random.nextDouble() * 2.0 - 1.0) * exp(-t * 11.0) * 0.14
-
-            val slideClick = if (t in 0.19..0.24) {
-                val lt = t - 0.19
-                sin(2.0 * PI * 2400.0 * lt) * exp(-lt * 120.0) * 0.25
-            } else 0.0
-
-            ((subBoom + midPunch + crack + tail + slideClick) * 0.78).coerceIn(-1.0, 1.0)
+            ((subBoom + midPunch + crack) * 0.78).coerceIn(-1.0, 1.0)
         }
     }
 
@@ -522,9 +531,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun releaseAllAudio() {
-        try { gunshotPlayer?.stop() } catch (_: Exception) {}
-        try { gunshotPlayer?.release() } catch (_: Exception) {}
-        gunshotPlayer = null
+        try { soundPool?.release() } catch (_: Exception) {}
+        soundPool = null
+        gunshotLoaded = false
 
         synchronized(activeAudioTracks) {
             for (track in activeAudioTracks) {
@@ -732,7 +741,7 @@ class MainActivity : AppCompatActivity() {
         if (gameOverlay.isManualLocked) return
         if (!isGameRunning || isRespawning || isReloading) return
         val now = System.currentTimeMillis()
-        if (now - lastShotTime < 180) return
+        if (now - lastShotTime < 140) return
         lastShotTime = now
 
         if (ammo <= 0) {
@@ -780,9 +789,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun onReloadClicked() {
-        if (isReloading || isRespawning) return
+        if (isReloading || isRespawning || ammo >= maxAmmo) return
         isReloading = true
         playReloadSound()
+        gameOverlay.triggerReloadAnimation(1250L)
         gameOverlay.invalidate()
         mainHandler.postDelayed({
             if (!isDestroyed) {
@@ -791,7 +801,7 @@ class MainActivity : AppCompatActivity() {
                 playReloadSound()
                 gameOverlay.invalidate()
             }
-        }, 1000)
+        }, 1250L)
     }
 
     fun onRematchClicked() {
