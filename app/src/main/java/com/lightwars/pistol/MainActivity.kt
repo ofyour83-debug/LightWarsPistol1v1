@@ -40,6 +40,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import android.graphics.ImageFormat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.pose.Pose
 import com.google.mlkit.vision.pose.PoseDetection
@@ -300,6 +301,7 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
                 isHost = false
                 startMatch()
             }
+            "PLAYER_LOCKED" -> overlay?.setOpponentLocked(true)
             "HIT" -> {
                 vibrate(120)
                 overlay?.receiveDamage(message.optInt("damage", 4).coerceIn(4, 13), message.optBoolean("headshot"))
@@ -421,6 +423,7 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
                         previewUseCase,
                         analysis
                     )
+                    boundCamera?.cameraControl?.setZoomRatio(1f)
                 } catch (error: Throwable) {
                     android.util.Log.e(TAG, "Camera binding failed.", error)
                     Toast.makeText(this, "Camera unavailable: ${error.localizedMessage ?: "permission or device error"}", Toast.LENGTH_LONG).show()
@@ -448,9 +451,11 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
             detector.process(input)
                 .addOnSuccessListener(cameraExecutor) { pose ->
                     if (!destroyed) {
-                        val boxes = mapPoseToOverlay(pose, proxy.width, proxy.height, proxy.imageInfo.rotationDegrees)
+                        val boxes = mapPoseToOverlay(pose, proxy, proxy.imageInfo.rotationDegrees)
                         mainHandler.post {
-                            if (!destroyed) overlay?.updateTargets(boxes.first, boxes.second)
+                            if (!destroyed) {
+                                overlay?.updateTargets(boxes.head, boxes.body, boxes.lowerBody, boxes.signature)
+                            }
                         }
                     }
                 }
@@ -464,11 +469,15 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         }
     }
 
-    private fun mapPoseToOverlay(pose: Pose, sourceWidth: Int, sourceHeight: Int, rotation: Int): Pair<RectF?, RectF?> {
-        val view = overlay ?: return null to null
+    private fun mapPoseToOverlay(pose: Pose, image: ImageProxy, rotation: Int): PoseTargetSnapshot {
+        val view = overlay ?: return PoseTargetSnapshot(null, null, null, null)
+        val sourceWidth = image.width
+        val sourceHeight = image.height
         val rotatedWidth = if (rotation == 90 || rotation == 270) sourceHeight.toFloat() else sourceWidth.toFloat()
         val rotatedHeight = if (rotation == 90 || rotation == 270) sourceWidth.toFloat() else sourceHeight.toFloat()
-        if (rotatedWidth <= 0f || rotatedHeight <= 0f || view.width == 0 || view.height == 0) return null to null
+        if (rotatedWidth <= 0f || rotatedHeight <= 0f || view.width == 0 || view.height == 0) {
+            return PoseTargetSnapshot(null, null, null, null)
+        }
         val scale = max(view.width / rotatedWidth, view.height / rotatedHeight)
         val offsetX = (view.width - rotatedWidth * scale) / 2f
         val offsetY = (view.height - rotatedHeight * scale) / 2f
@@ -489,6 +498,8 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         val rightShoulder = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.RIGHT_SHOULDER)?.position
         val leftHip = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.LEFT_HIP)?.position
         val rightHip = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.RIGHT_HIP)?.position
+        val leftKnee = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.LEFT_KNEE)?.position
+        val rightKnee = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.RIGHT_KNEE)?.position
         val head = if (leftEar != null && rightEar != null) {
             val left = mapPoint(leftEar.x, leftEar.y)
             val right = mapPoint(rightEar.x, rightEar.y)
@@ -520,7 +531,89 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
             val bottom = hipY - shoulderWidth * 0.12f
             if (bottom > top) RectF(left, top, right, bottom) else null
         } else null
-        return head to body
+        val lowerBody = if (leftHip != null && rightHip != null && leftKnee != null && rightKnee != null) {
+            val hips = listOf(mapPoint(leftHip.x, leftHip.y), mapPoint(rightHip.x, rightHip.y))
+            val knees = listOf(mapPoint(leftKnee.x, leftKnee.y), mapPoint(rightKnee.x, rightKnee.y))
+            val points = hips + knees
+            val left = points.minOf { it.x }
+            val right = points.maxOf { it.x }
+            val top = minOf(hips[0].y, hips[1].y)
+            val bottom = maxOf(knees[0].y, knees[1].y)
+            if (right > left && bottom > top) RectF(left, top, right, bottom) else null
+        } else null
+        val upperSource = if (leftShoulder != null && rightShoulder != null && leftHip != null && rightHip != null) {
+            sourceRegion(listOf(leftShoulder, rightShoulder, leftHip, rightHip), sourceWidth, sourceHeight)
+        } else null
+        val lowerSource = if (leftHip != null && rightHip != null && leftKnee != null && rightKnee != null) {
+            sourceRegion(listOf(leftHip, rightHip, leftKnee, rightKnee), sourceWidth, sourceHeight)
+        } else null
+        val upperColor = upperSource?.let { sampleYuvColor(image, it) }
+        val lowerColor = lowerSource?.let { sampleYuvColor(image, it) }
+        val signature = if (upperColor != null && lowerColor != null) {
+            ClothingSignature(
+                upperColor.first, upperColor.second, upperColor.third,
+                lowerColor.first, lowerColor.second, lowerColor.third
+            )
+        } else null
+        return PoseTargetSnapshot(head, body, lowerBody, signature)
+    }
+
+    private fun sourceRegion(
+        points: List<android.graphics.PointF>,
+        width: Int,
+        height: Int
+    ): RectF? {
+        val minX = points.minOf { it.x }.coerceIn(0f, width.toFloat())
+        val maxX = points.maxOf { it.x }.coerceIn(0f, width.toFloat())
+        val minY = points.minOf { it.y }.coerceIn(0f, height.toFloat())
+        val maxY = points.maxOf { it.y }.coerceIn(0f, height.toFloat())
+        if (maxX - minX < width * 0.025f || maxY - minY < height * 0.025f) return null
+        return RectF(
+            minX + (maxX - minX) * 0.16f,
+            minY + (maxY - minY) * 0.14f,
+            maxX - (maxX - minX) * 0.16f,
+            maxY - (maxY - minY) * 0.14f
+        )
+    }
+
+    private fun sampleYuvColor(image: ImageProxy, region: RectF): Triple<Float, Float, Float>? {
+        if (image.format != ImageFormat.YUV_420_888) return null
+        val planes = image.planes
+        if (planes.size < 3) return null
+        val yPlane = planes[0]
+        val uPlane = planes[1]
+        val vPlane = planes[2]
+        val left = region.left.toInt().coerceIn(0, image.width - 1)
+        val right = region.right.toInt().coerceIn(left + 1, image.width)
+        val top = region.top.toInt().coerceIn(0, image.height - 1)
+        val bottom = region.bottom.toInt().coerceIn(top + 1, image.height)
+        val yBuffer = yPlane.buffer
+        val uBuffer = uPlane.buffer
+        val vBuffer = vPlane.buffer
+        var redTotal = 0L
+        var greenTotal = 0L
+        var blueTotal = 0L
+        var count = 0
+        val stepX = maxOf(1, (right - left) / 5)
+        val stepY = maxOf(1, (bottom - top) / 5)
+        var py = top
+        while (py < bottom) {
+            var px = left
+            while (px < right) {
+                val yy = yBuffer.get(yBuffer.position() + py * yPlane.rowStride + px * yPlane.pixelStride).toInt() and 0xff
+                val uu = (uBuffer.get(uBuffer.position() + (py / 2) * uPlane.rowStride + (px / 2) * uPlane.pixelStride).toInt() and 0xff) - 128
+                val vv = (vBuffer.get(vBuffer.position() + (py / 2) * vPlane.rowStride + (px / 2) * vPlane.pixelStride).toInt() and 0xff) - 128
+                val c = (yy - 16).coerceAtLeast(0)
+                redTotal += ((298 * c + 409 * vv + 128) shr 8).coerceIn(0, 255)
+                greenTotal += ((298 * c - 100 * uu - 208 * vv + 128) shr 8).coerceIn(0, 255)
+                blueTotal += ((298 * c + 516 * uu + 128) shr 8).coerceIn(0, 255)
+                count++
+                px += stepX
+            }
+            py += stepY
+        }
+        if (count == 0) return null
+        return Triple(redTotal.toFloat() / count, greenTotal.toFloat() / count, blueTotal.toFloat() / count)
     }
 
     override fun onFire() {
@@ -550,6 +643,20 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         vibrate(18)
     }
 
+    override fun onPlayerLocked() {
+        network?.send("PLAYER_LOCKED")
+    }
+
+    override fun onCountdownEvent(label: String) {
+        if (label == "FIGHT!") {
+            playTone(ToneGenerator.TONE_PROP_ACK, 180)
+            vibrate(100)
+        } else {
+            playTone(ToneGenerator.TONE_PROP_BEEP, 100)
+            vibrate(35)
+        }
+    }
+
     private fun animateScreenShake() {
         val container = gameContainer ?: return
         shakeAnimator?.cancel()
@@ -574,20 +681,9 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
 
     override fun onAimChanged(isAiming: Boolean) {
         val camera = boundCamera ?: return
-        val zoom = camera.cameraInfo.zoomState.value ?: return
-        val target = if (isAiming) minOf(1.12f, zoom.maxZoomRatio) else zoom.minZoomRatio
         zoomAnimator?.cancel()
-        zoomAnimator = ValueAnimator.ofFloat(zoom.zoomRatio, target).apply {
-            duration = 180L
-            addUpdateListener { animator ->
-                runCatching {
-                    camera.cameraControl.setZoomRatio(animator.animatedValue as Float)
-                }.onFailure { error ->
-                    android.util.Log.w(TAG, "Camera zoom adjustment failed.", error)
-                }
-            }
-            start()
-        }
+        runCatching { camera.cameraControl.setZoomRatio(1f) }
+            .onFailure { error -> android.util.Log.w(TAG, "Could not keep camera at 1x zoom.", error) }
     }
 
     override fun onRoundLost() {
@@ -731,6 +827,12 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
 }
 
 private data class DiscoveredRoom(val code: String, val ip: String)
+private data class PoseTargetSnapshot(
+    val head: RectF?,
+    val body: RectF?,
+    val lowerBody: RectF?,
+    val signature: ClothingSignature?
+)
 
 private class RoomNetwork(
     private val onStatus: (String) -> Unit,
