@@ -358,7 +358,7 @@ class GameOverlayView(
             moveTo(cx - slideWidth * 0.39f, slideBottom - 8f * density)
             lineTo(cx + slideWidth * 0.39f, slideBottom - 8f * density)
             lineTo(cx + slideWidth * 0.34f, bottom - h * 0.025f)
-            quadraticTo(cx, bottom + 12f * density, cx - slideWidth * 0.34f, bottom - h * 0.025f)
+            quadTo(cx, bottom + 12f * density, cx - slideWidth * 0.34f, bottom - h * 0.025f)
             close()
         }
         canvas.drawPath(frame, fillPaint)
