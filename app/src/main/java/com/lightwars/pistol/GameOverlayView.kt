@@ -12,8 +12,15 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Handler
 import android.os.Looper
+import android.content.Context.SENSOR_SERVICE
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.cos
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -23,7 +30,7 @@ class GameOverlayView(
     context: Context,
     private val practiceMode: Boolean,
     private val listener: Listener
-) : View(context) {
+) : View(context), SensorEventListener {
     interface Listener {
         fun onFire()
         fun onHit(damage: Int, headshot: Boolean)
@@ -31,6 +38,7 @@ class GameOverlayView(
         fun onAimChanged(isAiming: Boolean)
         fun onRoundLost()
         fun onRematch()
+        fun onReloadFeedback()
     }
 
     private val ui = Handler(Looper.getMainLooper())
@@ -56,8 +64,14 @@ class GameOverlayView(
     private var targetHead: RectF? = null
     private var targetBody: RectF? = null
     private var aimProgress = 0f
-    private var recoil = 0f
-    private var flashAlpha = 0
+    private var recoilStartedAt = 0L
+    private var recoilHorizontal = 0f
+    private var shotStartedAt = 0L
+    private var reloadStartedAt = 0L
+    private var shellStartedAt = 0L
+    private var shellDirection = 1f
+    private var shakeStartedAt = 0L
+    private var movementAmount = 0f
     private var damageFlash = 0
     private var hitMarkerUntil = 0L
     private var damagePopupUntil = 0L
@@ -70,6 +84,7 @@ class GameOverlayView(
     private var droneRoundHits = 0
     private var reloadRunnable: Runnable? = null
     private var roundRunnable: Runnable? = null
+    private var reloadFeedbackRunnable: Runnable? = null
     private var aimingPointerId = MotionEvent.INVALID_POINTER_ID
     private var aimCenter = PointF()
     private var fireCenter = PointF()
@@ -79,6 +94,8 @@ class GameOverlayView(
     private val reloadRect = RectF()
     private val rematchRect = RectF()
     private var pistol: Bitmap? = null
+    private val sensorManager = context.getSystemService(SENSOR_SERVICE) as? SensorManager
+    private var acceleration = 0f
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.BOLD)
@@ -95,13 +112,97 @@ class GameOverlayView(
 
     init {
         isClickable = true
-        val options = BitmapFactory.Options().apply { inSampleSize = 2 }
-        pistol = runCatching { BitmapFactory.decodeResource(resources, R.drawable.pistol_ads, options) }.getOrNull()
+        pistol = runCatching {
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = 2
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inMutable = true
+            }
+            BitmapFactory.decodeResource(resources, R.drawable.pistol_ads, options)
+                ?.copy(Bitmap.Config.ARGB_8888, true)
+                ?.also(::removeGreenScreen)
+        }.getOrNull()
     }
+
+    private fun removeGreenScreen(bitmap: Bitmap) {
+        val width = bitmap.width
+        val height = bitmap.height
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val keyed = BooleanArray(pixels.size)
+        for (index in pixels.indices) {
+            val color = pixels[index]
+            val red = Color.red(color)
+            val green = Color.green(color)
+            val blue = Color.blue(color)
+            if (green > 130 && green > red * 1.25f && green > blue * 1.25f) {
+                keyed[index] = true
+                pixels[index] = Color.TRANSPARENT
+            }
+        }
+
+        val original = pixels.copyOf()
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val index = y * width + x
+                if (keyed[index]) continue
+                var distance = 3
+                for (dy in -2..2) {
+                    val ny = y + dy
+                    if (ny !in 0 until height) continue
+                    for (dx in -2..2) {
+                        if (dx * dx + dy * dy > 4) continue
+                        val nx = x + dx
+                        if (nx in 0 until width && keyed[ny * width + nx]) {
+                            distance = min(distance, max(abs(dx), abs(dy)))
+                        }
+                    }
+                }
+                if (distance <= 2) {
+                    val color = original[index]
+                    val alpha = if (distance == 1) 180 else 235
+                    val red = Color.red(color)
+                    val green = Color.green(color)
+                    val blue = Color.blue(color)
+                    val spill = (green - max(red, blue)).coerceAtLeast(0)
+                    pixels[index] = Color.argb(
+                        alpha,
+                        red,
+                        (green - spill * (if (distance == 1) 0.72f else 0.45f)).toInt().coerceIn(0, 255),
+                        blue
+                    )
+                }
+            }
+        }
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        runCatching {
+            sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
+                sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+            }
+        }
+    }
+
+    override fun onSensorChanged(event: SensorEvent) {
+        val magnitude = kotlin.math.sqrt(
+            event.values[0] * event.values[0] +
+                event.values[1] * event.values[1] +
+                event.values[2] * event.values[2]
+        )
+        acceleration = acceleration * 0.82f + magnitude * 0.18f
+        movementAmount = ((acceleration - 0.25f) / 2.5f).coerceIn(0f, 1f)
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onDetachedFromWindow() {
         reloadRunnable?.let(ui::removeCallbacks)
+        reloadFeedbackRunnable?.let(ui::removeCallbacks)
         roundRunnable?.let(ui::removeCallbacks)
+        sensorManager?.unregisterListener(this)
         super.onDetachedFromWindow()
     }
 
@@ -112,8 +213,6 @@ class GameOverlayView(
         val h = height.toFloat()
         val now = android.os.SystemClock.elapsedRealtime()
         aimProgress += ((if (aiming || locked) 1f else 0f) - aimProgress) * 0.2f
-        recoil *= 0.78f
-        flashAlpha = max(0, flashAlpha - 34)
         damageFlash = max(0, damageFlash - 12)
         drawTarget(canvas, now)
         drawHitMarker(canvas)
@@ -197,41 +296,141 @@ class GameOverlayView(
     }
 
     private fun drawPistol(canvas: Canvas, w: Float, h: Float) {
-        val gunHeight = h * (0.48f + aimProgress * 0.06f)
-        val centerX = w * (0.535f - aimProgress * 0.035f)
-        val bottom = h + h * 0.04f - aimProgress * h * 0.035f - recoil
-        val muzzleY = bottom - gunHeight * 0.82f
-        if (flashAlpha > 0) {
-            fillPaint.shader = RadialGradient(
-                centerX, muzzleY, 120f * density,
-                intArrayOf(Color.argb(flashAlpha, 255, 250, 210), Color.argb(flashAlpha / 2, 255, 140, 20), Color.TRANSPARENT),
-                null,
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(centerX, muzzleY, 120f * density, fillPaint)
-            fillPaint.shader = null
-        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        val gunHeight = h * 0.52f
+        val centerX = w * (0.55f - aimProgress * 0.05f)
+        val breath = now / 720.0
+        val swayScale = 3f + movementAmount * 7f
+        val swayX = (sin(breath).toFloat() * cos(breath).toFloat()) * swayScale * density
+        val swayY = sin(breath * 2.0).toFloat() * swayScale * density
+        val recoilProgress = if (recoilStartedAt == 0L) 1f else
+            ((now - recoilStartedAt) / 140f).coerceIn(0f, 1f)
+        val recoilEnvelope = if (recoilProgress >= 1f) 0f else
+            (1f - recoilProgress) * (1f - recoilProgress) * (1f + 7f * recoilProgress)
+        val recoilY = 32f * density * recoilEnvelope
+        val recoilAngle = -6f * recoilEnvelope
+        val recoilScale = 1f + 0.08f * recoilEnvelope
+        val microKick = recoilHorizontal * recoilEnvelope
+        val reload = reloadPose(now)
+        val bottom = h + swayY + reload.first * density - recoilY
+        val weaponX = centerX + swayX + microKick + shakeOffset(now)
+        val muzzleY = bottom - gunHeight * 0.94f
+
         val bitmap = pistol
+        val alpha = if (shotStartedAt != 0L) {
+            (now - shotStartedAt).coerceIn(0L, 55L).toFloat()
+        } else 55f
+        val flashVisibility = 1f - alpha / 55f
+
         if (bitmap != null) {
             val gunWidth = gunHeight * bitmap.width / bitmap.height
             canvas.save()
-            canvas.rotate(-5f * (1f - aimProgress), centerX, bottom)
-            canvas.drawBitmap(bitmap, null, RectF(centerX - gunWidth / 2f, bottom - gunHeight, centerX + gunWidth / 2f, bottom), bitmapPaint)
+            canvas.rotate(recoilAngle + reload.second, weaponX, bottom)
+            canvas.scale(recoilScale, recoilScale, weaponX, bottom)
+            canvas.drawBitmap(
+                bitmap,
+                null,
+                RectF(weaponX - gunWidth / 2f, bottom - gunHeight, weaponX + gunWidth / 2f, bottom),
+                bitmapPaint
+            )
             canvas.restore()
         } else {
             fillPaint.color = Color.rgb(31, 37, 43)
-            canvas.drawRoundRect(centerX - gunHeight * 0.11f, bottom - gunHeight * 0.78f, centerX + gunHeight * 0.11f, bottom, 13f, 13f, fillPaint)
-            fillPaint.color = Color.rgb(87, 255, 183)
-            canvas.drawCircle(centerX, bottom - gunHeight * 0.76f, 4f * density, fillPaint)
+            canvas.save()
+            canvas.rotate(recoilAngle + reload.second, weaponX, bottom)
+            canvas.drawRoundRect(weaponX - gunHeight * 0.11f, bottom - gunHeight * 0.78f, weaponX + gunHeight * 0.11f, bottom, 13f, 13f, fillPaint)
+            canvas.restore()
         }
-        if (aiming || locked) {
-            val sightCx = w / 2f
-            val sightCy = h / 2f
-            fillPaint.color = Color.rgb(75, 255, 150)
-            canvas.drawCircle(sightCx - 7f * density, sightCy, 2.6f * density, fillPaint)
-            canvas.drawCircle(sightCx + 7f * density, sightCy, 2.6f * density, fillPaint)
-            canvas.drawCircle(sightCx, sightCy, 2.9f * density, fillPaint)
+        drawShell(canvas, now, weaponX, muzzleY)
+        if (flashVisibility > 0f) drawMuzzleFlash(canvas, weaponX, muzzleY, flashVisibility)
+    }
+
+    private fun reloadPose(now: Long): Pair<Float, Float> {
+        if (!reloading || reloadStartedAt == 0L) return 0f to 0f
+        val elapsed = now - reloadStartedAt
+        return when {
+            elapsed < 350L -> {
+                val t = (elapsed / 350f).coerceIn(0f, 1f)
+                val eased = t * t * (3f - 2f * t)
+                140f * eased to -28f * eased
+            }
+            elapsed < 800L -> {
+                val t = ((elapsed - 350L) / 450f).coerceIn(0f, 1f)
+                val bump = sin(t * Math.PI).toFloat()
+                (115f - 25f * bump) to (-28f + 20f * t)
+            }
+            else -> {
+                val t = ((elapsed - 800L) / 400f).coerceIn(0f, 1f)
+                val returnProgress = (t * 2f).coerceIn(0f, 1f)
+                val eased = returnProgress * returnProgress * (3f - 2f * returnProgress)
+                val rackY = if (t < 0.25f) 15f else 15f * (1f - eased)
+                val rackAngle = if (t < 0.25f) -4f else -4f * (1f - eased)
+                rackY to rackAngle
+            }
         }
+    }
+
+    private fun shakeOffset(now: Long): Float {
+        if (shakeStartedAt == 0L) return 0f
+        val progress = (now - shakeStartedAt) / 35f
+        if (progress >= 1f) return 0f
+        return sin(progress * Math.PI).toFloat() * 4f * density * shellDirection
+    }
+
+    private fun drawMuzzleFlash(canvas: Canvas, x: Float, y: Float, visibility: Float) {
+        val radius = 30f * density
+        fillPaint.shader = RadialGradient(
+            x, y, radius * 1.6f,
+            intArrayOf(
+                Color.argb((235 * visibility).toInt(), 255, 255, 225),
+                Color.argb((220 * visibility).toInt(), 255, 190, 35),
+                Color.argb((0 * visibility).toInt(), 255, 80, 0)
+            ),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(x, y, radius * 1.6f, fillPaint)
+        fillPaint.shader = null
+        val path = android.graphics.Path()
+        for (index in 0 until 12) {
+            val angle = index * Math.PI / 6.0
+            val length = if (index % 2 == 0) radius else radius * 0.38f
+            val px = x + cos(angle).toFloat() * length
+            val py = y + sin(angle).toFloat() * length
+            if (index == 0) path.moveTo(px, py) else path.lineTo(px, py)
+        }
+        path.close()
+        fillPaint.color = Color.argb((230 * visibility).toInt(), 255, 205, 75)
+        canvas.drawPath(path, fillPaint)
+
+        val elapsed = android.os.SystemClock.elapsedRealtime() - shotStartedAt
+        if (elapsed < 55L) {
+            val smokeProgress = elapsed / 55f
+            fillPaint.color = Color.argb(((48 * (1f - smokeProgress)) * visibility).toInt(), 235, 240, 242)
+            canvas.drawOval(
+                x - (9f + smokeProgress * 12f) * density,
+                y - (14f + smokeProgress * 22f) * density,
+                x + (9f + smokeProgress * 12f) * density,
+                y + (14f + smokeProgress * 22f) * density,
+                fillPaint
+            )
+        }
+    }
+
+    private fun drawShell(canvas: Canvas, now: Long, x: Float, y: Float) {
+        if (shellStartedAt == 0L) return
+        val elapsed = now - shellStartedAt
+        if (elapsed !in 0L..420L) return
+        val seconds = elapsed / 1000f
+        val shellX = x + shellDirection * (24f * density + seconds * 140f * density)
+        val shellY = y - seconds * 185f * density + seconds * seconds * 250f * density
+        canvas.save()
+        canvas.rotate(shellDirection * elapsed * 1.2f, shellX, shellY)
+        fillPaint.color = Color.rgb(209, 152, 47)
+        canvas.drawRoundRect(shellX - 3f * density, shellY - 8f * density, shellX + 3f * density, shellY + 8f * density, 2f * density, 2f * density, fillPaint)
+        fillPaint.color = Color.rgb(255, 218, 106)
+        canvas.drawCircle(shellX, shellY - 6f * density, 2f * density, fillPaint)
+        canvas.restore()
     }
 
     private fun drawHud(canvas: Canvas, w: Float, h: Float) {
@@ -313,10 +512,6 @@ class GameOverlayView(
             canvas.drawRect(0f, 0f, w, h, fillPaint)
             fillPaint.shader = null
         }
-        if (flashAlpha > 0) {
-            fillPaint.color = Color.argb((flashAlpha / 4).coerceAtMost(55), 255, 255, 255)
-            canvas.drawRect(0f, 0f, w, h, fillPaint)
-        }
         if (banner.isNotEmpty()) {
             fillPaint.color = Color.argb(205, 10, 14, 18)
             canvas.drawRoundRect(w * 0.28f, h * 0.36f, w * 0.72f, h * 0.53f, 14f * density, 14f * density, fillPaint)
@@ -340,9 +535,6 @@ class GameOverlayView(
 
     private fun drawCalibration(canvas: Canvas, w: Float, h: Float) {
         if (!calibrationPhase) return
-        linePaint.color = Color.argb(220, 80, 255, 190)
-        linePaint.strokeWidth = 2f * density
-        canvas.drawCircle(w / 2f, h / 2f, 10f * density, linePaint)
         fillPaint.color = Color.argb(220, 10, 14, 18)
         canvas.drawRoundRect(w * 0.20f, h * 0.10f, w * 0.80f, h * 0.29f, 16f * density, 16f * density, fillPaint)
         textPaint.textSize = 22f * density
@@ -350,7 +542,7 @@ class GameOverlayView(
         textPaint.textSize = 14f * density
         canvas.drawText(calibrationMessage, w / 2f, h * 0.22f, textPaint)
         textPaint.textSize = 13f * density
-        canvas.drawText("Place the opponent's head or torso under the reticle.", w / 2f, h * 0.265f, textPaint)
+        canvas.drawText("Place the opponent near the center of the camera view.", w / 2f, h * 0.265f, textPaint)
         markRect.set(w / 2f - 145f * density, h * 0.77f, w / 2f + 145f * density, h * 0.77f + 52f * density)
         fillPaint.color = Color.argb(230, 32, 150, 112)
         canvas.drawRoundRect(markRect, 14f * density, 14f * density, fillPaint)
@@ -394,8 +586,16 @@ class GameOverlayView(
         if (ammo <= 0 || reloading || gameOver || roundEnding || calibrationPhase) return false
         if (!practiceMode && !targetLocked) return false
         ammo--
-        recoil = 48f * density + Random.nextFloat() * 12f * density
-        flashAlpha = 255
+        val now = android.os.SystemClock.elapsedRealtime()
+        recoilStartedAt = now
+        recoilHorizontal = Random.nextFloat() * 10f * density - 5f * density
+        shotStartedAt = now
+        shellStartedAt = now
+        shellDirection = if (Random.nextBoolean()) 1f else -1f
+        shakeStartedAt = now
+        if (ammo == 0) {
+            ui.postDelayed({ beginReload() }, 80L)
+        }
         invalidate()
         return true
     }
@@ -449,15 +649,21 @@ class GameOverlayView(
     fun beginReload() {
         if (reloading || ammo == maxAmmo || gameOver || roundEnding) return
         reloading = true
+        reloadStartedAt = android.os.SystemClock.elapsedRealtime()
         invalidate()
         reloadRunnable?.let(ui::removeCallbacks)
+        reloadFeedbackRunnable?.let(ui::removeCallbacks)
+        reloadFeedbackRunnable = Runnable {
+            if (reloading) listener.onReloadFeedback()
+        }.also { ui.postDelayed(it, 600L) }
         val task = Runnable {
             reloading = false
+            reloadStartedAt = 0L
             ammo = maxAmmo
             invalidate()
         }
         reloadRunnable = task
-        ui.postDelayed(task, 1_000L)
+        ui.postDelayed(task, 1_200L)
     }
 
     fun receiveDamage(damage: Int, headshot: Boolean) {
