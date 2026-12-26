@@ -189,8 +189,8 @@ class GameOverlayView(
         floodFrom(0, 1)
         floodFrom(width - 1, 2)
         for (index in pixels.indices) {
-            if (visited[index] != 0) {
-                alphaMask[index] = 0
+            if (visited[index] != 0.toByte()) {
+                alphaMask[index] = 0.toByte()
                 continue
             }
             val x = index % width
@@ -203,7 +203,7 @@ class GameOverlayView(
                     val neighborX = x + offsetX
                     if (neighborX !in 0 until width) continue
                     val neighbor = neighborY * width + neighborX
-                    if (visited[neighbor] == 0) continue
+                    if (visited[neighbor] == 0.toByte()) continue
                     val distance = kotlin.math.sqrt((offsetX * offsetX + offsetY * offsetY).toFloat())
                     if (distance <= 2f) nearestBackground = min(nearestBackground, distance)
                 }
