@@ -13,7 +13,7 @@
         android:allowBackup="true"
         android:label="Light Wars Pistol 1v1"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AppCompat.NoActionBar">
+        android:theme="@style/Theme.LightWars">
         <activity
             android:name=".MainActivity"
             android:exported="true"
