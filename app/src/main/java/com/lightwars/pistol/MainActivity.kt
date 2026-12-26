@@ -68,6 +68,8 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
     private var zoomAnimator: ValueAnimator? = null
     private var previewView: PreviewView? = null
     private var overlay: GameOverlayView? = null
+    private var gameContainer: FrameLayout? = null
+    private var shakeAnimator: ValueAnimator? = null
     private var lobbyStatus: TextView? = null
     private var roomCodeLabel: TextView? = null
     private var network: RoomNetwork? = null
@@ -340,6 +342,7 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         val gameOverlay = GameOverlayView(this, isPractice, this)
         previewView = preview
         overlay = gameOverlay
+        gameContainer = frame
         frame.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         frame.addView(gameOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(frame)
@@ -528,6 +531,7 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         }
         playShotSound()
         vibrate(28)
+        animateScreenShake()
         view.shootAtCrosshair()
     }
 
@@ -539,6 +543,33 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
     override fun onReload() {
         overlay?.beginReload()
         playTone(ToneGenerator.TONE_PROP_BEEP, 100)
+    }
+
+    override fun onReloadFeedback() {
+        playTone(ToneGenerator.TONE_PROP_ACK, 60)
+        vibrate(18)
+    }
+
+    private fun animateScreenShake() {
+        val container = gameContainer ?: return
+        shakeAnimator?.cancel()
+        val direction = if (kotlin.random.Random.nextBoolean()) 1f else -1f
+        shakeAnimator = ValueAnimator.ofFloat(0f, 1f, 0f).apply {
+            duration = 35L
+            addUpdateListener { animator ->
+                val strength = animator.animatedValue as Float
+                container.translationX = direction * 4f * resources.displayMetrics.density * strength
+                container.translationY = -2f * resources.displayMetrics.density * strength
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    container.translationX = 0f
+                    container.translationY = 0f
+                    shakeAnimator = null
+                }
+            })
+            start()
+        }
     }
 
     override fun onAimChanged(isAiming: Boolean) {
@@ -649,6 +680,11 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
 
     override fun onDestroy() {
         destroyed = true
+        shakeAnimator?.cancel()
+        shakeAnimator = null
+        gameContainer?.translationX = 0f
+        gameContainer?.translationY = 0f
+        gameContainer = null
         zoomAnimator?.cancel()
         zoomAnimator = null
         boundCamera = null
