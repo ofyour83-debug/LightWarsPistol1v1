@@ -14,4 +14,6 @@ gradle assembleDebug
 
 Both phones must be connected to the same Wi-Fi network or hotspot. The host creates a room and shares the four-digit code or host IP; the guest can discover the room or enter the IP manually. The host starts the match after the guest connects. Local network discovery depends on the router allowing UDP broadcast and peer-to-peer traffic.
 
-Pose landmarks are processed locally and are not uploaded. A shot only registers against a detected head/body region at the crosshair, or against the moving practice drone.
+Before a network match starts, both players must mark a detected full-body pose. The lock persists through all rounds, and both clients start after the `PLAYER_LOCKED` handshake and a three-second countdown. Pose landmarks and sampled upper/lower clothing colors are processed locally and are not uploaded; hitboxes are gated on 0.75 color similarity in both regions.
+
+The clothing comparison is a visual heuristic, not person identification: ML Kit Pose Detection returns one detected pose and cannot guarantee that a similarly dressed bystander will be rejected. Treat local-network play as an experimental game mode and do not use it as a safety system.
