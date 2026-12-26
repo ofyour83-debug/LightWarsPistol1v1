@@ -60,6 +60,9 @@ class GameOverlayView(
     private var flashAlpha = 0
     private var damageFlash = 0
     private var hitMarkerUntil = 0L
+    private var damagePopupUntil = 0L
+    private var damagePopup = ""
+    private var damagePopupHeadshot = false
     private var banner = ""
     private var networkMessage = ""
     private var networkGood = true
@@ -114,6 +117,7 @@ class GameOverlayView(
         damageFlash = max(0, damageFlash - 12)
         drawTarget(canvas, now)
         drawHitMarker(canvas)
+        drawDamagePopup(canvas, w, h, now)
         drawPistol(canvas, w, h)
         drawHud(canvas, w, h)
         drawControls(canvas, w, h)
@@ -183,6 +187,15 @@ class GameOverlayView(
         }
     }
 
+    private fun drawDamagePopup(canvas: Canvas, w: Float, h: Float, now: Long) {
+        if (damagePopup.isEmpty() || damagePopupUntil <= now) return
+        val progress = ((damagePopupUntil - now) / 700f).coerceIn(0f, 1f)
+        textPaint.textSize = (if (damagePopupHeadshot) 22f else 19f) * density
+        textPaint.color = if (damagePopupHeadshot) Color.rgb(255, 195, 75) else Color.WHITE
+        canvas.drawText(damagePopup, w / 2f, h / 2f - 26f * density - (1f - progress) * 18f * density, textPaint)
+        textPaint.color = Color.WHITE
+    }
+
     private fun drawPistol(canvas: Canvas, w: Float, h: Float) {
         val gunHeight = h * (0.48f + aimProgress * 0.06f)
         val centerX = w * (0.535f - aimProgress * 0.035f)
@@ -215,9 +228,9 @@ class GameOverlayView(
             val sightCx = w / 2f
             val sightCy = h / 2f
             fillPaint.color = Color.rgb(75, 255, 150)
-            canvas.drawCircle(sightCx - 7f * density, sightCy - 2f * density, 2.6f * density, fillPaint)
-            canvas.drawCircle(sightCx + 7f * density, sightCy - 2f * density, 2.6f * density, fillPaint)
-            canvas.drawCircle(sightCx, sightCy - 8f * density, 2.9f * density, fillPaint)
+            canvas.drawCircle(sightCx - 7f * density, sightCy, 2.6f * density, fillPaint)
+            canvas.drawCircle(sightCx + 7f * density, sightCy, 2.6f * density, fillPaint)
+            canvas.drawCircle(sightCx, sightCy, 2.9f * density, fillPaint)
         }
     }
 
@@ -327,15 +340,18 @@ class GameOverlayView(
 
     private fun drawCalibration(canvas: Canvas, w: Float, h: Float) {
         if (!calibrationPhase) return
+        linePaint.color = Color.argb(220, 80, 255, 190)
+        linePaint.strokeWidth = 2f * density
+        canvas.drawCircle(w / 2f, h / 2f, 10f * density, linePaint)
         fillPaint.color = Color.argb(220, 10, 14, 18)
-        canvas.drawRoundRect(w * 0.20f, h * 0.18f, w * 0.80f, h * 0.62f, 16f * density, 16f * density, fillPaint)
-        textPaint.textSize = 24f * density
-        canvas.drawText("MARK & LOCK ENEMY", w / 2f, h * 0.28f, textPaint)
+        canvas.drawRoundRect(w * 0.20f, h * 0.10f, w * 0.80f, h * 0.29f, 16f * density, 16f * density, fillPaint)
+        textPaint.textSize = 22f * density
+        canvas.drawText("MARK & LOCK ENEMY", w / 2f, h * 0.17f, textPaint)
         textPaint.textSize = 14f * density
-        canvas.drawText(calibrationMessage, w / 2f, h * 0.35f, textPaint)
+        canvas.drawText(calibrationMessage, w / 2f, h * 0.22f, textPaint)
         textPaint.textSize = 13f * density
-        canvas.drawText("Line the enemy head or inner torso on the exact center.", w / 2f, h * 0.41f, textPaint)
-        markRect.set(w / 2f - 145f * density, h * 0.48f, w / 2f + 145f * density, h * 0.48f + 52f * density)
+        canvas.drawText("Place the opponent's head or torso under the reticle.", w / 2f, h * 0.265f, textPaint)
+        markRect.set(w / 2f - 145f * density, h * 0.77f, w / 2f + 145f * density, h * 0.77f + 52f * density)
         fillPaint.color = Color.argb(230, 32, 150, 112)
         canvas.drawRoundRect(markRect, 14f * density, 14f * density, fillPaint)
         textPaint.textSize = 16f * density
@@ -398,12 +414,18 @@ class GameOverlayView(
         }
         val headHit = targetHead?.contains(cx, cy) == true
         val bodyHit = targetBody?.contains(cx, cy) == true
-        val practiceHit = practiceMode && droneBounds(android.os.SystemClock.elapsedRealtime()).contains(cx, cy)
+        val practiceTarget = droneBounds(android.os.SystemClock.elapsedRealtime())
+        val practiceHit = practiceMode && practiceTarget.contains(cx, cy)
         if (headHit || bodyHit || practiceHit) {
-            val damage = if (headHit) 50 else 25
+            val practiceHeadshot = practiceHit && cy < practiceTarget.centerY()
+            val headshot = headHit || practiceHeadshot
+            val damage = if (headshot) (10..13).random() else (4..9).random()
             hitMarkerUntil = android.os.SystemClock.elapsedRealtime() + 240L
             hitMarkerX = cx
             hitMarkerY = cy
+            damagePopup = "-$damage${if (headshot) " HEADSHOT" else ""}"
+            damagePopupHeadshot = headshot
+            damagePopupUntil = android.os.SystemClock.elapsedRealtime() + 700L
             if (practiceHit) {
                 droneHealth = (droneHealth - damage).coerceAtLeast(0)
                 droneRoundHits++
@@ -412,7 +434,7 @@ class GameOverlayView(
                     roundWon()
                     droneHealth = 100
                 }
-            } else listener.onHit(damage, headHit)
+            } else listener.onHit(damage, headshot)
         }
         invalidate()
     }
@@ -440,8 +462,12 @@ class GameOverlayView(
 
     fun receiveDamage(damage: Int, headshot: Boolean) {
         if (gameOver || roundEnding) return
-        health = (health - damage.coerceIn(1, 50)).coerceAtLeast(0)
+        val actualDamage = damage.coerceIn(4, 13)
+        health = (health - actualDamage).coerceAtLeast(0)
         damageFlash = 170
+        damagePopup = "-$actualDamage${if (headshot) " HEADSHOT" else ""}"
+        damagePopupHeadshot = headshot
+        damagePopupUntil = android.os.SystemClock.elapsedRealtime() + 700L
         if (health == 0) roundLost()
         invalidate()
     }
