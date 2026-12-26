@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.RectF
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.ToneGenerator
 import android.net.ConnectivityManager
 import android.net.Network
@@ -28,7 +29,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Camera
 import androidx.camera.core.ImageAnalysis
@@ -57,10 +58,10 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 
-class MainActivity : ComponentActivity(), GameOverlayView.Listener {
+class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var cameraExecutor: ExecutorService
-    private lateinit var poseDetector: com.google.mlkit.vision.pose.PoseDetector
+    private var poseDetector: com.google.mlkit.vision.pose.PoseDetector? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var boundCamera: Camera? = null
     private var zoomAnimator: ValueAnimator? = null
@@ -71,6 +72,7 @@ class MainActivity : ComponentActivity(), GameOverlayView.Listener {
     private var network: RoomNetwork? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var sound: ToneGenerator? = null
+    private var shotSound: MediaPlayer? = null
     private var lastShotAt = 0L
     private var isPractice = false
     private var isHost = false
@@ -80,19 +82,33 @@ class MainActivity : ComponentActivity(), GameOverlayView.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         cameraExecutor = Executors.newSingleThreadExecutor()
-        poseDetector = PoseDetection.getClient(
-            PoseDetectorOptions.Builder()
-                .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
-                .build()
-        )
+        poseDetector = try {
+            PoseDetection.getClient(
+                PoseDetectorOptions.Builder()
+                    .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
+                    .build()
+            )
+        } catch (error: Exception) {
+            android.util.Log.e(TAG, "Pose detection could not be initialized.", error)
+            null
+        }
         sound = try {
             ToneGenerator(AudioManager.STREAM_MUSIC, 70)
         } catch (error: Exception) {
             android.util.Log.w(TAG, "Audio effects are unavailable.", error)
             null
         }
+        shotSound = try {
+            MediaPlayer.create(this, R.raw.gunshot_punch)
+        } catch (error: Exception) {
+            android.util.Log.w(TAG, "Pistol audio could not be initialized.", error)
+            null
+        }
         applyImmersiveMode()
         showLobby()
+        if (poseDetector == null) {
+            lobbyStatus?.text = "Pose detection is unavailable. Restart the app to try again."
+        }
         observeConnectivity()
     }
 
@@ -326,6 +342,10 @@ class MainActivity : ComponentActivity(), GameOverlayView.Listener {
     }
 
     private fun beginGame() {
+        if (poseDetector == null) {
+            Toast.makeText(this, "Pose detection is unavailable. Restart the app to try again.", Toast.LENGTH_LONG).show()
+            return
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION_REQUEST)
             lobbyStatus?.text = "Camera access is required to play."
@@ -372,9 +392,14 @@ class MainActivity : ComponentActivity(), GameOverlayView.Listener {
             proxy.close()
             return
         }
+        val detector = poseDetector
+        if (detector == null) {
+            proxy.close()
+            return
+        }
         try {
             val input = InputImage.fromMediaImage(mediaImage, proxy.imageInfo.rotationDegrees)
-            poseDetector.process(input)
+            detector.process(input)
                 .addOnSuccessListener(cameraExecutor) { pose ->
                     if (!destroyed) {
                         val boxes = mapPoseToOverlay(pose, proxy.width, proxy.height, proxy.imageInfo.rotationDegrees)
@@ -455,6 +480,7 @@ class MainActivity : ComponentActivity(), GameOverlayView.Listener {
             playTone(ToneGenerator.TONE_PROP_NACK, 100)
             return
         }
+        playShotSound()
         playTone(ToneGenerator.TONE_PROP_BEEP2, 75)
         vibrate(28)
         view.shootAtCrosshair()
@@ -500,6 +526,15 @@ class MainActivity : ComponentActivity(), GameOverlayView.Listener {
     private fun playTone(tone: Int, duration: Int) {
         runCatching { sound?.startTone(tone, duration) }
             .onFailure { android.util.Log.w(TAG, "Audio tone could not be played.", it) }
+    }
+
+    private fun playShotSound() {
+        runCatching {
+            shotSound?.let { player ->
+                if (player.isPlaying) player.seekTo(0)
+                player.start()
+            }
+        }.onFailure { android.util.Log.w(TAG, "Pistol audio could not be played.", it) }
     }
 
     private fun vibrate(durationMs: Long) {
@@ -574,7 +609,8 @@ class MainActivity : ComponentActivity(), GameOverlayView.Listener {
         zoomAnimator = null
         boundCamera = null
         cameraProvider?.unbindAll()
-        poseDetector.close()
+        poseDetector?.close()
+        poseDetector = null
         cameraExecutor.shutdownNow()
         network?.close()
         network = null
@@ -584,6 +620,8 @@ class MainActivity : ComponentActivity(), GameOverlayView.Listener {
         }
         sound?.release()
         sound = null
+        shotSound?.release()
+        shotSound = null
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
