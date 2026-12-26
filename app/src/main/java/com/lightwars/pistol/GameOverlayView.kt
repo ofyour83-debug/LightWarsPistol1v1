@@ -268,7 +268,7 @@ class GameOverlayView(
             ((now - recoilStartedAt) / 150f).coerceIn(0f, 1f)
         val recoilEnvelope = if (recoilProgress >= 1f) 0f else
             (1f - recoilProgress) * (1f - recoilProgress) * (1f + 4f * recoilProgress)
-        val recoilY = 22f * density * recoilEnvelope
+        val recoilY = 22f * recoilEnvelope
         val recoilScale = 1f + 0.06f * recoilEnvelope
         val reload = reloadPose(now)
         val imageHeight = h * 0.54f
@@ -291,6 +291,7 @@ class GameOverlayView(
             RectF(imageLeft, imageTop, imageLeft + imageWidth, h),
             pistolPaint
         )
+        drawMagazine(canvas, imageLeft, imageTop, imageWidth, imageHeight, now)
         drawShell(canvas, now, shellX, shellY)
         if (flashVisibility > 0f) drawMuzzleFlash(canvas, muzzleX, muzzleY, flashVisibility)
         canvas.restore()
@@ -553,19 +554,52 @@ class GameOverlayView(
         canvas.drawCircle(cx + 13f * density, slideBottom + 1f * density, 2.2f * density, fillPaint)
     }
 
-    private fun drawMagazine(canvas: Canvas, cx: Float, bottom: Float, now: Long) {
+    private fun drawMagazine(
+        canvas: Canvas,
+        imageLeft: Float,
+        imageTop: Float,
+        imageWidth: Float,
+        imageHeight: Float,
+        now: Long
+    ) {
         if (!reloading || reloadStartedAt == 0L) return
         val elapsed = now - reloadStartedAt
-        if (elapsed !in 0L..800L) return
-        val progress = when {
-            elapsed < 350L -> elapsed / 350f
-            else -> 1f - ((elapsed - 350L) / 450f).coerceIn(0f, 1f)
+        if (elapsed !in 0L..1_250L) return
+        val magazineHeight = imageHeight * 0.12f
+        val separation = when {
+            elapsed < 400L -> {
+                val t = (elapsed / 400f).coerceIn(0f, 1f)
+                val eased = t * t * (3f - 2f * t)
+                magazineHeight * eased
+            }
+            elapsed < 850L -> {
+                val t = ((elapsed - 400L) / 450f).coerceIn(0f, 1f)
+                val eased = t * t * (3f - 2f * t)
+                magazineHeight * (1f - eased) - sin(t * Math.PI).toFloat() * 3f * density
+            }
+            else -> 0f
         }
-        val magTop = bottom - 7f * density + (24f + 32f * progress) * density
+        val magazineWidth = imageWidth * 0.06f
+        val magazineX = imageLeft + imageWidth * 0.575f
+        val magazineTop = imageTop + imageHeight * 0.58f + separation
         fillPaint.color = Color.rgb(5, 7, 9)
-        canvas.drawRoundRect(cx - 9f * density, magTop, cx + 9f * density, magTop + 42f * density, 3f * density, 3f * density, fillPaint)
+        canvas.drawRoundRect(
+            magazineX - magazineWidth * 0.5f,
+            magazineTop,
+            magazineX + magazineWidth * 0.5f,
+            magazineTop + magazineHeight,
+            3f * density,
+            3f * density,
+            fillPaint
+        )
         fillPaint.color = Color.rgb(106, 111, 114)
-        canvas.drawRect(cx - 6f * density, magTop + 6f * density, cx + 6f * density, magTop + 8f * density, fillPaint)
+        canvas.drawRect(
+            magazineX - magazineWidth * 0.34f,
+            magazineTop + 6f * density,
+            magazineX + magazineWidth * 0.34f,
+            magazineTop + 8f * density,
+            fillPaint
+        )
     }
 
     private fun reloadPose(now: Long): Pair<Float, Float> {
