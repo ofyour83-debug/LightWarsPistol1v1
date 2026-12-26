@@ -1,6 +1,8 @@
 package com.lightwars.pistol
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -51,6 +53,16 @@ class GameOverlayView(
 
     private val ui = Handler(Looper.getMainLooper())
     private val density = resources.displayMetrics.density
+    private val pistolBitmap = BitmapFactory.decodeResource(
+        resources,
+        R.drawable.pistol_first_person,
+        BitmapFactory.Options().apply {
+            inScaled = false
+            inMutable = true
+        }
+    ).also(::removeConnectedBackground)
+    private val pistolRect = RectF()
+    private val pistolPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val maxAmmo = 15
     private var ammo = maxAmmo
     private var health = 100
@@ -271,24 +283,76 @@ class GameOverlayView(
         val recoilY = 20f * density * recoilEnvelope
         val recoilScale = 1f + 0.07f * recoilEnvelope
         val reload = reloadPose(now)
-        val bottom = h + 30f * density
         val weaponX = centerX + swayX
-        val slideTop = bottom - h * 0.54f + 12f * density * recoilEnvelope
-        val muzzleY = slideTop + swayY + reload.first * density - recoilY
+        val imageHeight = h * 0.54f
+        val imageWidth = imageHeight * pistolBitmap.width / pistolBitmap.height
+        pistolRect.set(
+            weaponX - imageWidth / 2f,
+            h - imageHeight,
+            weaponX + imageWidth / 2f,
+            h
+        )
+        val muzzleY = h - imageHeight + swayY + reload.first * density - recoilY
         val flashVisibility = if (shotStartedAt == 0L) 0f else
             (1f - (now - shotStartedAt).coerceIn(0L, 180L) / 180f).coerceIn(0f, 1f)
         canvas.save()
-        canvas.rotate(reload.second, w * 0.5f, h)
-        canvas.scale(recoilScale, recoilScale, w * 0.5f, h)
+        canvas.rotate(reload.second - 6f * recoilEnvelope, weaponX, h)
+        canvas.scale(recoilScale, recoilScale, weaponX, h)
         canvas.translate(0f, swayY + reload.first * density - recoilY)
-        drawTacticalSleeves(canvas, w, h, bottom)
-        drawPistolBase(canvas, weaponX, bottom, h, recoilEnvelope)
-        drawGloves(canvas, w, h)
-        drawPistolDetails(canvas, weaponX, bottom, h, recoilEnvelope)
-        drawMagazine(canvas, weaponX, bottom, now)
+        canvas.drawBitmap(pistolBitmap, null, pistolRect, pistolPaint)
         canvas.restore()
         drawShell(canvas, now, weaponX, muzzleY)
         if (flashVisibility > 0f) drawMuzzleFlash(canvas, weaponX, muzzleY, flashVisibility)
+    }
+
+    private fun removeConnectedBackground(bitmap: Bitmap) {
+        val width = bitmap.width
+        val height = bitmap.height
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val transparent = BooleanArray(pixels.size)
+        val queue = IntArray(pixels.size)
+        val cornerSeeds = intArrayOf(0, width - 1)
+        val cornerColors = intArrayOf(pixels[cornerSeeds[0]], pixels[cornerSeeds[1]])
+
+        for (corner in cornerSeeds.indices) {
+            val seedIndex = cornerSeeds[corner]
+            if (transparent[seedIndex]) continue
+            var head = 0
+            var tail = 0
+            queue[tail++] = seedIndex
+            transparent[seedIndex] = true
+            fun addIfBackground(neighbor: Int) {
+                if (!transparent[neighbor] &&
+                    colorDistanceIsBelowThreshold(pixels[neighbor], cornerColors[corner])
+                ) {
+                    transparent[neighbor] = true
+                    queue[tail++] = neighbor
+                }
+            }
+
+            while (head < tail) {
+                val index = queue[head++]
+                val x = index % width
+                val y = index / width
+                if (x > 0) addIfBackground(index - 1)
+                if (x < width - 1) addIfBackground(index + 1)
+                if (y > 0) addIfBackground(index - width)
+                if (y < height - 1) addIfBackground(index + width)
+            }
+        }
+
+        for (index in pixels.indices) {
+            if (transparent[index]) pixels[index] = Color.TRANSPARENT
+        }
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+    }
+
+    private fun colorDistanceIsBelowThreshold(first: Int, second: Int): Boolean {
+        val red = Color.red(first) - Color.red(second)
+        val green = Color.green(first) - Color.green(second)
+        val blue = Color.blue(first) - Color.blue(second)
+        return red * red + green * green + blue * blue < 48 * 48
     }
 
     private fun drawTacticalSleeves(canvas: Canvas, w: Float, h: Float, bottom: Float) {
