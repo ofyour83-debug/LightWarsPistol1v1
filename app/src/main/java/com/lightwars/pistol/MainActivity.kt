@@ -137,7 +137,7 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         root.addView(title, matchWidth(WRAP_CONTENT))
         root.addView(spacer(6))
         root.addView(TextView(this).apply {
-            text = "v4.0"
+            text = "v5.0"
             textSize = 12f
             setTextColor(0xff55e6bd.toInt())
             gravity = Gravity.CENTER
@@ -670,12 +670,19 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         val container = gameContainer ?: return
         shakeAnimator?.cancel()
         val direction = if (kotlin.random.Random.nextBoolean()) 1f else -1f
-        shakeAnimator = ValueAnimator.ofFloat(0f, 1f, 0f).apply {
-            duration = 35L
+        shakeAnimator = ValueAnimator.ofFloat(0f, 0.35f).apply {
+            duration = 350L
             addUpdateListener { animator ->
-                val strength = animator.animatedValue as Float
-                container.translationX = direction * 4f * resources.displayMetrics.density * strength
-                container.translationY = -2f * resources.displayMetrics.density * strength
+                val seconds = (animator.animatedValue as Float).toDouble()
+                val naturalFrequency = kotlin.math.sqrt(280.0)
+                val damping = 22.0 / (2.0 * naturalFrequency)
+                val dampedFrequency = naturalFrequency * kotlin.math.sqrt(1.0 - damping * damping)
+                val response = kotlin.math.exp(-damping * naturalFrequency * seconds) *
+                    (kotlin.math.cos(dampedFrequency * seconds) +
+                        damping * naturalFrequency / dampedFrequency * kotlin.math.sin(dampedFrequency * seconds))
+                val amplitude = 4f * response.toFloat().coerceAtLeast(0f)
+                container.translationX = direction * amplitude
+                container.translationY = amplitude * 0.2f
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
