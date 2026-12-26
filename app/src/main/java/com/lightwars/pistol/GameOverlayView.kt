@@ -51,18 +51,6 @@ class GameOverlayView(
         fun onPlayerLocked()
         fun onCountdownEvent(label: String)
     }
-    if (waitingForOpponent) {
-        fillPaint.color = Color.argb(215, 8, 12, 16)
-        canvas.drawRoundRect(w * 0.22f, h * 0.39f, w * 0.78f, h * 0.53f, 14f * density, 14f * density, fillPaint)
-        textPaint.textSize = 22f * density
-        canvas.drawText("ENEMY LOCKED — WAITING FOR OPPONENT...", w / 2f, h * 0.475f, textPaint)
-    }
-    if (countdownLabel.isNotEmpty()) {
-        fillPaint.color = Color.argb(215, 8, 12, 16)
-        canvas.drawRoundRect(w * 0.38f, h * 0.36f, w * 0.62f, h * 0.54f, 16f * density, 16f * density, fillPaint)
-        textPaint.textSize = 54f * density
-        canvas.drawText(countdownLabel, w / 2f, h * 0.485f, textPaint)
-    }
 
     private val ui = Handler(Looper.getMainLooper())
     private val density = resources.displayMetrics.density
@@ -589,6 +577,18 @@ class GameOverlayView(
             canvas.drawRoundRect(w * 0.28f, h * 0.36f, w * 0.72f, h * 0.53f, 14f * density, 14f * density, fillPaint)
             textPaint.textSize = 27f * density
             canvas.drawText(banner, w / 2f, h * 0.46f, textPaint)
+        }
+        if (waitingForOpponent) {
+            fillPaint.color = Color.argb(215, 8, 12, 16)
+            canvas.drawRoundRect(w * 0.22f, h * 0.39f, w * 0.78f, h * 0.53f, 14f * density, 14f * density, fillPaint)
+            textPaint.textSize = 22f * density
+            canvas.drawText("ENEMY LOCKED — WAITING FOR OPPONENT...", w / 2f, h * 0.475f, textPaint)
+        }
+        if (countdownLabel.isNotEmpty()) {
+            fillPaint.color = Color.argb(215, 8, 12, 16)
+            canvas.drawRoundRect(w * 0.38f, h * 0.36f, w * 0.62f, h * 0.54f, 16f * density, 16f * density, fillPaint)
+            textPaint.textSize = 54f * density
+            canvas.drawText(countdownLabel, w / 2f, h * 0.485f, textPaint)
         }
         if (gameOver) {
             fillPaint.color = Color.argb(230, 8, 12, 16)
