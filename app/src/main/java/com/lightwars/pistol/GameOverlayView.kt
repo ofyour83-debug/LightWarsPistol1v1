@@ -26,6 +26,15 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
 
+data class ClothingSignature(
+    val upperRed: Float,
+    val upperGreen: Float,
+    val upperBlue: Float,
+    val lowerRed: Float,
+    val lowerGreen: Float,
+    val lowerBlue: Float
+)
+
 class GameOverlayView(
     context: Context,
     private val practiceMode: Boolean,
@@ -39,6 +48,8 @@ class GameOverlayView(
         fun onRoundLost()
         fun onRematch()
         fun onReloadFeedback()
+        fun onPlayerLocked()
+        fun onCountdownEvent(label: String)
     }
 
     private val ui = Handler(Looper.getMainLooper())
@@ -56,6 +67,12 @@ class GameOverlayView(
     private var roundEnding = false
     private var targetLocked = false
     private var calibrationPhase = !practiceMode
+    private var opponentLocked = false
+    private var waitingForOpponent = false
+    private var countdownStarted = false
+    private var fightStarted = false
+    private var countdownLabel = ""
+    private var countdownTask: Runnable? = null
     private var lockCenter = PointF()
     private val markRect = RectF()
     private var calibrationMessage = "PHYSICALLY AIM AT THE ENEMY"
@@ -63,6 +80,9 @@ class GameOverlayView(
     private var hitMarkerY = 0f
     private var targetHead: RectF? = null
     private var targetBody: RectF? = null
+    private var targetLowerBody: RectF? = null
+    private var currentClothingSignature: ClothingSignature? = null
+    private var lockedClothingSignature: ClothingSignature? = null
     private var aimProgress = 0f
     private var recoilStartedAt = 0L
     private var recoilHorizontal = 0f
@@ -109,6 +129,9 @@ class GameOverlayView(
     }
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val dronePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val sleevePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val leftSleevePath = android.graphics.Path()
+    private val rightSleevePath = android.graphics.Path()
 
     init {
         isClickable = true
@@ -179,6 +202,7 @@ class GameOverlayView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        if (practiceMode) startCountdown()
         runCatching {
             sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
                 sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
@@ -202,6 +226,7 @@ class GameOverlayView(
         reloadRunnable?.let(ui::removeCallbacks)
         reloadFeedbackRunnable?.let(ui::removeCallbacks)
         roundRunnable?.let(ui::removeCallbacks)
+        countdownTask?.let(ui::removeCallbacks)
         sensorManager?.unregisterListener(this)
         super.onDetachedFromWindow()
     }
@@ -297,7 +322,7 @@ class GameOverlayView(
 
     private fun drawPistol(canvas: Canvas, w: Float, h: Float) {
         val now = android.os.SystemClock.elapsedRealtime()
-        val gunHeight = h * 0.52f
+        val gunHeight = h * 0.54f
         val centerX = w * (0.55f - aimProgress * 0.05f)
         val breath = now / 720.0
         val swayScale = 3f + movementAmount * 7f
@@ -312,7 +337,7 @@ class GameOverlayView(
         val recoilScale = 1f + 0.08f * recoilEnvelope
         val microKick = recoilHorizontal * recoilEnvelope
         val reload = reloadPose(now)
-        val bottom = h + swayY + reload.first * density - recoilY
+        val bottom = h + 24f * density + swayY + reload.first * density - recoilY
         val weaponX = centerX + swayX + microKick + shakeOffset(now)
         val muzzleY = bottom - gunHeight * 0.94f
 
@@ -322,27 +347,62 @@ class GameOverlayView(
         } else 55f
         val flashVisibility = 1f - alpha / 55f
 
+        canvas.save()
+        canvas.translate(weaponX - w * 0.5f, 0f)
+        canvas.rotate(recoilAngle + reload.second, w * 0.5f, h)
+        canvas.scale(recoilScale, recoilScale, w * 0.5f, h)
+        drawTacticalSleeves(canvas, w, h)
         if (bitmap != null) {
             val gunWidth = gunHeight * bitmap.width / bitmap.height
-            canvas.save()
-            canvas.rotate(recoilAngle + reload.second, weaponX, bottom)
-            canvas.scale(recoilScale, recoilScale, weaponX, bottom)
             canvas.drawBitmap(
                 bitmap,
                 null,
-                RectF(weaponX - gunWidth / 2f, bottom - gunHeight, weaponX + gunWidth / 2f, bottom),
+                RectF(w * 0.5f - gunWidth / 2f, bottom - gunHeight, w * 0.5f + gunWidth / 2f, bottom),
                 bitmapPaint
             )
-            canvas.restore()
         } else {
             fillPaint.color = Color.rgb(31, 37, 43)
-            canvas.save()
-            canvas.rotate(recoilAngle + reload.second, weaponX, bottom)
-            canvas.drawRoundRect(weaponX - gunHeight * 0.11f, bottom - gunHeight * 0.78f, weaponX + gunHeight * 0.11f, bottom, 13f, 13f, fillPaint)
-            canvas.restore()
+            canvas.drawRoundRect(w * 0.5f - gunHeight * 0.11f, bottom - gunHeight * 0.78f, w * 0.5f + gunHeight * 0.11f, bottom, 13f, 13f, fillPaint)
         }
+        canvas.restore()
         drawShell(canvas, now, weaponX, muzzleY)
         if (flashVisibility > 0f) drawMuzzleFlash(canvas, weaponX, muzzleY, flashVisibility)
+    }
+
+    private fun drawTacticalSleeves(canvas: Canvas, w: Float, h: Float) {
+        sleevePaint.shader = android.graphics.LinearGradient(
+            0f, h * 0.76f, 0f, h,
+            intArrayOf(Color.rgb(24, 29, 33), Color.rgb(8, 10, 12), Color.rgb(17, 20, 23)),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        leftSleevePath.reset()
+        leftSleevePath.apply {
+            moveTo(w * 0.00f, h)
+            lineTo(w * 0.00f, h * 0.91f)
+            lineTo(w * 0.29f, h * 0.76f)
+            lineTo(w * 0.43f, h * 0.84f)
+            lineTo(w * 0.46f, h)
+            close()
+        }
+        rightSleevePath.reset()
+        rightSleevePath.apply {
+            moveTo(w, h)
+            lineTo(w, h * 0.91f)
+            lineTo(w * 0.71f, h * 0.76f)
+            lineTo(w * 0.57f, h * 0.84f)
+            lineTo(w * 0.54f, h)
+            close()
+        }
+        canvas.drawPath(leftSleevePath, sleevePaint)
+        canvas.drawPath(rightSleevePath, sleevePaint)
+        sleevePaint.shader = null
+        sleevePaint.color = Color.argb(180, 3, 5, 7)
+        canvas.drawRoundRect(w * 0.285f, h * 0.82f, w * 0.435f, h * 0.855f, 5f * density, 5f * density, sleevePaint)
+        canvas.drawRoundRect(w * 0.565f, h * 0.82f, w * 0.715f, h * 0.855f, 5f * density, 5f * density, sleevePaint)
+        sleevePaint.color = Color.argb(110, 97, 105, 110)
+        canvas.drawLine(w * 0.30f, h * 0.825f, w * 0.42f, h * 0.825f, sleevePaint)
+        canvas.drawLine(w * 0.58f, h * 0.825f, w * 0.70f, h * 0.825f, sleevePaint)
     }
 
     private fun reloadPose(now: Long): Pair<Float, Float> {
@@ -457,7 +517,7 @@ class GameOverlayView(
         fillPaint.color = if (health > 30) Color.WHITE else Color.RED
         canvas.drawRect(healthX - 4f * density, barBottom - (barBottom - barTop) * (health / 100f), healthX + 4f * density, barBottom, fillPaint)
         textPaint.textSize = 17f * density
-        canvas.drawText(if (reloading) "..." else "$ammo", ammoX, barTop - 10f * density, textPaint)
+        canvas.drawText(if (reloading) "..." else "$ammo / $maxAmmo", ammoX - 8f * density, barTop - 10f * density, textPaint)
         val gap = 4f * density
         val segmentHeight = ((barBottom - barTop) - gap * (maxAmmo - 1)) / maxAmmo
         for (index in 0 until maxAmmo) {
@@ -487,10 +547,10 @@ class GameOverlayView(
         val pillW = 108f * density
         val pillH = 37f * density
         lockRect.set(aimCenter.x - pillW / 2f, aimCenter.y - aimRadius - 48f * density, aimCenter.x + pillW / 2f, aimCenter.y - aimRadius - 11f * density)
-        fillPaint.color = if (locked) Color.argb(140, 0, 160, 120) else Color.argb(85, 0, 0, 0)
+        fillPaint.color = if (targetLocked || locked) Color.argb(140, 0, 160, 120) else Color.argb(85, 0, 0, 0)
         canvas.drawRoundRect(lockRect, 18f * density, 18f * density, fillPaint)
         textPaint.textSize = 14f * density
-        canvas.drawText(if (locked) "LOCKED" else "LOCK", lockRect.centerX(), lockRect.centerY() + 5f * density, textPaint)
+        canvas.drawText(if (targetLocked || locked) "LOCKED" else "LOCK", lockRect.centerX(), lockRect.centerY() + 5f * density, textPaint)
         fillPaint.color = Color.argb(80, 240, 40, 40)
         canvas.drawCircle(fireCenter.x, fireCenter.y, fireRadius, fillPaint)
         linePaint.color = Color.argb(190, 255, 255, 255)
@@ -518,6 +578,18 @@ class GameOverlayView(
             textPaint.textSize = 27f * density
             canvas.drawText(banner, w / 2f, h * 0.46f, textPaint)
         }
+        if (waitingForOpponent) {
+            fillPaint.color = Color.argb(215, 8, 12, 16)
+            canvas.drawRoundRect(w * 0.22f, h * 0.39f, w * 0.78f, h * 0.53f, 14f * density, 14f * density, fillPaint)
+            textPaint.textSize = 22f * density
+            canvas.drawText("ENEMY LOCKED — WAITING FOR OPPONENT...", w / 2f, h * 0.475f, textPaint)
+        }
+        if (countdownLabel.isNotEmpty()) {
+            fillPaint.color = Color.argb(215, 8, 12, 16)
+            canvas.drawRoundRect(w * 0.38f, h * 0.36f, w * 0.62f, h * 0.54f, 16f * density, 16f * density, fillPaint)
+            textPaint.textSize = 54f * density
+            canvas.drawText(countdownLabel, w / 2f, h * 0.485f, textPaint)
+        }
         if (gameOver) {
             fillPaint.color = Color.argb(230, 8, 12, 16)
             canvas.drawRect(0f, 0f, w, h, fillPaint)
@@ -536,13 +608,19 @@ class GameOverlayView(
     private fun drawCalibration(canvas: Canvas, w: Float, h: Float) {
         if (!calibrationPhase) return
         fillPaint.color = Color.argb(220, 10, 14, 18)
-        canvas.drawRoundRect(w * 0.20f, h * 0.10f, w * 0.80f, h * 0.29f, 16f * density, 16f * density, fillPaint)
-        textPaint.textSize = 22f * density
-        canvas.drawText("MARK & LOCK ENEMY", w / 2f, h * 0.17f, textPaint)
+        val frameWidth = w * 0.32f
+        val frameHeight = h * 0.78f
+        val frame = RectF((w - frameWidth) / 2f, h * 0.08f, (w + frameWidth) / 2f, h * 0.08f + frameHeight)
+        linePaint.color = Color.argb(205, 80, 255, 190)
+        linePaint.strokeWidth = 2f * density
+        canvas.drawRoundRect(frame, 12f * density, 12f * density, linePaint)
+        canvas.drawLine(frame.left, frame.top + frameHeight * 0.48f, frame.right, frame.top + frameHeight * 0.48f, linePaint)
+        textPaint.textSize = 21f * density
+        canvas.drawText("MARK & LOCK ENEMY", w / 2f, h * 0.13f, textPaint)
         textPaint.textSize = 14f * density
-        canvas.drawText(calibrationMessage, w / 2f, h * 0.22f, textPaint)
+        canvas.drawText(calibrationMessage, w / 2f, h * 0.18f, textPaint)
         textPaint.textSize = 13f * density
-        canvas.drawText("Place the opponent near the center of the camera view.", w / 2f, h * 0.265f, textPaint)
+        canvas.drawText("Fit the full body inside the frame.", w / 2f, h * 0.22f, textPaint)
         markRect.set(w / 2f - 145f * density, h * 0.77f, w / 2f + 145f * density, h * 0.77f + 52f * density)
         fillPaint.color = Color.argb(230, 32, 150, 112)
         canvas.drawRoundRect(markRect, 14f * density, 14f * density, fillPaint)
@@ -550,10 +628,38 @@ class GameOverlayView(
         canvas.drawText("MARK & LOCK ENEMY", markRect.centerX(), markRect.centerY() + 6f * density, textPaint)
     }
 
-    fun updateTargets(head: RectF?, body: RectF?) {
-        targetHead = head?.let(::RectF)
-        targetBody = body?.let(::RectF)
+    fun updateTargets(
+        head: RectF?,
+        body: RectF?,
+        lowerBody: RectF?,
+        signature: ClothingSignature?
+    ) {
+        currentClothingSignature = signature
+        val matchesLock = !targetLocked || signaturesMatch(lockedClothingSignature, signature)
+        targetHead = if (matchesLock) head?.let(::RectF) else null
+        targetBody = if (matchesLock) body?.let(::RectF) else null
+        targetLowerBody = if (matchesLock) lowerBody?.let(::RectF) else null
         invalidate()
+    }
+
+    private fun signaturesMatch(locked: ClothingSignature?, current: ClothingSignature?): Boolean {
+        if (locked == null || current == null) return false
+        fun similarity(r1: Float, g1: Float, b1: Float, r2: Float, g2: Float, b2: Float): Float {
+            val dr = r1 - r2
+            val dg = g1 - g2
+            val db = b1 - b2
+            val rms = kotlin.math.sqrt((dr * dr + dg * dg + db * db) / 3f)
+            return 1f - rms / 255f
+        }
+        val upper = similarity(
+            locked.upperRed, locked.upperGreen, locked.upperBlue,
+            current.upperRed, current.upperGreen, current.upperBlue
+        )
+        val lower = similarity(
+            locked.lowerRed, locked.lowerGreen, locked.lowerBlue,
+            current.lowerRed, current.lowerGreen, current.lowerBlue
+        )
+        return upper >= 0.75f && lower >= 0.75f
     }
 
     fun markAndLockEnemy(): Boolean {
@@ -563,17 +669,54 @@ class GameOverlayView(
         val candidate = if (targetHead?.contains(cx, cy) == true) targetHead
         else if (targetBody?.contains(cx, cy) == true) targetBody
         else null
-        if (candidate == null) {
-            calibrationMessage = "NO ENEMY AT SIGHT — AIM ONCE MORE"
+        val signature = currentClothingSignature
+        if (candidate == null || targetLowerBody == null || signature == null) {
+            calibrationMessage = "FULL BODY REQUIRED — CENTER THE ENEMY"
             invalidate()
             return false
         }
         lockCenter.set(candidate.centerX(), candidate.centerY())
+        lockedClothingSignature = signature
         targetLocked = true
         calibrationPhase = false
+        waitingForOpponent = !practiceMode && !opponentLocked
         calibrationMessage = "ENEMY LOCKED"
+        listener.onPlayerLocked()
+        if (practiceMode || opponentLocked) startCountdown()
         invalidate()
         return true
+    }
+
+    fun setOpponentLocked(locked: Boolean) {
+        opponentLocked = locked
+        if (targetLocked && opponentLocked) startCountdown()
+        invalidate()
+    }
+
+    private fun startCountdown() {
+        if (countdownStarted || fightStarted) return
+        countdownStarted = true
+        waitingForOpponent = false
+        var count = 3
+        fun showNext() {
+            if (count > 0) {
+                countdownLabel = count.toString()
+                listener.onCountdownEvent(countdownLabel)
+                count--
+                countdownTask = Runnable { showNext() }.also { ui.postDelayed(it, 1_000L) }
+            } else {
+                countdownLabel = "FIGHT!"
+                fightStarted = true
+                listener.onCountdownEvent(countdownLabel)
+                invalidate()
+                countdownTask = Runnable {
+                    countdownLabel = ""
+                    invalidate()
+                }.also { ui.postDelayed(it, 600L) }
+            }
+            invalidate()
+        }
+        showNext()
     }
 
     fun setNetworkStatus(message: String, connected: Boolean) {
@@ -583,8 +726,8 @@ class GameOverlayView(
     }
 
     fun fireShot(): Boolean {
-        if (ammo <= 0 || reloading || gameOver || roundEnding || calibrationPhase) return false
-        if (!practiceMode && !targetLocked) return false
+        if (ammo <= 0 || reloading || gameOver || roundEnding || calibrationPhase || !fightStarted) return false
+        if (!practiceMode && (!targetLocked || !opponentLocked)) return false
         ammo--
         val now = android.os.SystemClock.elapsedRealtime()
         recoilStartedAt = now
@@ -735,7 +878,17 @@ class GameOverlayView(
         roundEnding = false
         banner = ""
         targetLocked = false
+        lockedClothingSignature = null
+        currentClothingSignature = null
+        targetLowerBody = null
         calibrationPhase = !practiceMode
+        opponentLocked = false
+        waitingForOpponent = false
+        countdownStarted = false
+        fightStarted = false
+        countdownLabel = ""
+        countdownTask?.let(ui::removeCallbacks)
+        countdownTask = null
         lockCenter.set(0f, 0f)
         calibrationMessage = "PHYSICALLY AIM AT THE ENEMY"
         invalidate()
@@ -761,7 +914,7 @@ class GameOverlayView(
                 val x = event.getX(index)
                 val y = event.getY(index)
                 when {
-                    lockRect.contains(x, y) -> {
+                    lockRect.contains(x, y) && !targetLocked -> {
                         locked = !locked
                         listener.onAimChanged(aiming || locked)
                         invalidate()
