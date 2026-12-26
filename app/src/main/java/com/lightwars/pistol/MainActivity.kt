@@ -135,6 +135,15 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
             gravity = Gravity.CENTER
         }
         root.addView(title, matchWidth(WRAP_CONTENT))
+        root.addView(spacer(6))
+        root.addView(TextView(this).apply {
+            text = "v3.0"
+            textSize = 12f
+            setTextColor(0xff55e6bd.toInt())
+            gravity = Gravity.CENTER
+            setPadding(12.dp(), 5.dp(), 12.dp(), 5.dp())
+            setBackgroundColor(0xff263643.toInt())
+        }, matchWidth(WRAP_CONTENT))
         root.addView(spacer(10))
         val status = TextView(this).apply {
             text = "LOCAL WI-FI / HOTSPOT MULTIPLAYER"
