@@ -4,8 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.RectF
+import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.MediaPlayer
+import android.media.SoundPool
 import android.media.ToneGenerator
 import android.net.ConnectivityManager
 import android.net.Network
@@ -72,8 +73,8 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
     private var network: RoomNetwork? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var sound: ToneGenerator? = null
-    private var shotSound: MediaPlayer? = null
-    private var lastShotAt = 0L
+    private var shotSoundPool: SoundPool? = null
+    @Volatile private var loadedShotSoundId = 0
     private var isPractice = false
     private var isHost = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -82,33 +83,8 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         cameraExecutor = Executors.newSingleThreadExecutor()
-        poseDetector = try {
-            PoseDetection.getClient(
-                PoseDetectorOptions.Builder()
-                    .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
-                    .build()
-            )
-        } catch (error: Exception) {
-            android.util.Log.e(TAG, "Pose detection could not be initialized.", error)
-            null
-        }
-        sound = try {
-            ToneGenerator(AudioManager.STREAM_MUSIC, 70)
-        } catch (error: Exception) {
-            android.util.Log.w(TAG, "Audio effects are unavailable.", error)
-            null
-        }
-        shotSound = try {
-            MediaPlayer.create(this, R.raw.gunshot_punch)
-        } catch (error: Exception) {
-            android.util.Log.w(TAG, "Pistol audio could not be initialized.", error)
-            null
-        }
         applyImmersiveMode()
         showLobby()
-        if (poseDetector == null) {
-            lobbyStatus?.text = "Pose detection is unavailable. Restart the app to try again."
-        }
         observeConnectivity()
     }
 
@@ -319,7 +295,7 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
             }
             "HIT" -> {
                 vibrate(120)
-                overlay?.receiveDamage(message.optInt("damage", 25).coerceIn(1, 50), message.optBoolean("headshot"))
+                overlay?.receiveDamage(message.optInt("damage", 4).coerceIn(4, 13), message.optBoolean("headshot"))
                 playTone(ToneGenerator.TONE_PROP_ACK, 100)
             }
             "ROUND_OVER" -> overlay?.opponentRoundOver()
@@ -342,13 +318,13 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
     }
 
     private fun beginGame() {
-        if (poseDetector == null) {
-            Toast.makeText(this, "Pose detection is unavailable. Restart the app to try again.", Toast.LENGTH_LONG).show()
-            return
-        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION_REQUEST)
             lobbyStatus?.text = "Camera access is required to play."
+            return
+        }
+        if (!initializeGameResources()) {
+            Toast.makeText(this, "Camera gameplay could not be initialized on this device.", Toast.LENGTH_LONG).show()
             return
         }
         val frame = FrameLayout(this)
@@ -365,25 +341,87 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         bindCamera(preview)
     }
 
-    private fun bindCamera(preview: PreviewView) {
-        val providerFuture = ProcessCameraProvider.getInstance(this)
-        providerFuture.addListener({
-            if (destroyed || isFinishing) return@addListener
-            try {
-                val provider = providerFuture.get()
-                cameraProvider = provider
-                val previewUseCase = Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
-                val analysis = ImageAnalysis.Builder()
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .setTargetResolution(android.util.Size(640, 480))
-                    .build()
-                    .also { it.setAnalyzer(cameraExecutor, ::analyzeFrame) }
-                provider.unbindAll()
-                boundCamera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase, analysis)
-            } catch (error: Exception) {
-                Toast.makeText(this, "Camera unavailable: ${error.localizedMessage ?: "permission or device error"}", Toast.LENGTH_LONG).show()
+    private fun initializeGameResources(): Boolean {
+        if (sound == null) {
+            sound = try {
+                ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+            } catch (error: Throwable) {
+                android.util.Log.w(TAG, "Audio effects are unavailable.", error)
+                null
             }
-        }, ContextCompat.getMainExecutor(this))
+        }
+        if (poseDetector == null) {
+            poseDetector = try {
+                PoseDetection.getClient(
+                    PoseDetectorOptions.Builder()
+                        .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
+                        .build()
+                )
+            } catch (error: Throwable) {
+                android.util.Log.e(TAG, "Pose detection could not be initialized.", error)
+                null
+            }
+        }
+        if (poseDetector == null) return false
+
+        if (shotSoundPool == null) {
+            try {
+                val attributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                val pool = SoundPool.Builder()
+                    .setMaxStreams(12)
+                    .setAudioAttributes(attributes)
+                    .build()
+                pool.setOnLoadCompleteListener { _, sampleId, status ->
+                    if (status == 0) loadedShotSoundId = sampleId
+                    else android.util.Log.w(TAG, "The pistol sound could not be loaded (status $status).")
+                }
+                shotSoundPool = pool
+                loadedShotSoundId = 0
+                pool.load(this, R.raw.gunshot_punch, 1)
+            } catch (error: Throwable) {
+                android.util.Log.w(TAG, "Pistol audio could not be initialized.", error)
+                shotSoundPool?.release()
+                shotSoundPool = null
+                loadedShotSoundId = 0
+            }
+        }
+        return true
+    }
+
+    private fun bindCamera(preview: PreviewView) {
+        try {
+            val providerFuture = ProcessCameraProvider.getInstance(this)
+            providerFuture.addListener({
+                if (destroyed || isFinishing) return@addListener
+                try {
+                    val provider = providerFuture.get()
+                    cameraProvider = provider
+                    val previewUseCase = Preview.Builder().build()
+                        .also { it.setSurfaceProvider(preview.surfaceProvider) }
+                    val analysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .setTargetResolution(android.util.Size(640, 480))
+                        .build()
+                        .also { it.setAnalyzer(cameraExecutor, ::analyzeFrame) }
+                    provider.unbindAll()
+                    boundCamera = provider.bindToLifecycle(
+                        this,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        previewUseCase,
+                        analysis
+                    )
+                } catch (error: Throwable) {
+                    android.util.Log.e(TAG, "Camera binding failed.", error)
+                    Toast.makeText(this, "Camera unavailable: ${error.localizedMessage ?: "permission or device error"}", Toast.LENGTH_LONG).show()
+                }
+            }, ContextCompat.getMainExecutor(this))
+        } catch (error: Throwable) {
+            android.util.Log.e(TAG, "Camera startup failed.", error)
+            Toast.makeText(this, "Camera unavailable: ${error.localizedMessage ?: "device error"}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun analyzeFrame(proxy: ImageProxy) {
@@ -412,7 +450,7 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
                     android.util.Log.w(TAG, "Pose analysis frame failed.", error)
                 }
                 .addOnCompleteListener(cameraExecutor) { proxy.close() }
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             proxy.close()
             if (!destroyed) android.util.Log.w(TAG, "Could not submit camera frame to pose detection.", error)
         }
@@ -437,23 +475,29 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
             return android.graphics.PointF(rotated.x * scale + offsetX, rotated.y * scale + offsetY)
         }
 
-        val nose = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.NOSE)?.position
         val leftEar = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.LEFT_EAR)?.position
         val rightEar = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.RIGHT_EAR)?.position
         val leftShoulder = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.LEFT_SHOULDER)?.position
         val rightShoulder = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.RIGHT_SHOULDER)?.position
         val leftHip = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.LEFT_HIP)?.position
         val rightHip = pose.getPoseLandmark(com.google.mlkit.vision.pose.PoseLandmark.RIGHT_HIP)?.position
-        val head = if (nose != null) {
-            val center = mapPoint(nose.x, nose.y)
-            val earDistance = if (leftEar != null && rightEar != null) {
-                val l = mapPoint(leftEar.x, leftEar.y)
-                val r = mapPoint(rightEar.x, rightEar.y)
-                kotlin.math.hypot(l.x - r.x, l.y - r.y)
-            } else view.width * 0.055f
+        val head = if (leftEar != null && rightEar != null) {
+            val left = mapPoint(leftEar.x, leftEar.y)
+            val right = mapPoint(rightEar.x, rightEar.y)
+            val center = android.graphics.PointF((left.x + right.x) / 2f, (left.y + right.y) / 2f)
+            val earDistance = kotlin.math.hypot(left.x - right.x, left.y - right.y)
             val halfWidth = (earDistance * 0.58f).coerceIn(view.width * 0.018f, view.width * 0.075f)
             val halfHeight = (earDistance * 0.82f).coerceIn(view.width * 0.022f, view.width * 0.095f)
             RectF(center.x - halfWidth, center.y - halfHeight, center.x + halfWidth, center.y + halfHeight)
+        } else if (leftShoulder != null && rightShoulder != null) {
+            val left = mapPoint(leftShoulder.x, leftShoulder.y)
+            val right = mapPoint(rightShoulder.x, rightShoulder.y)
+            val shoulderWidth = kotlin.math.hypot(left.x - right.x, left.y - right.y)
+            val halfWidth = (shoulderWidth * 0.23f).coerceIn(view.width * 0.018f, view.width * 0.075f)
+            val headHeight = (shoulderWidth * 0.38f).coerceIn(view.width * 0.025f, view.width * 0.09f)
+            val centerX = (left.x + right.x) / 2f
+            val shoulderY = (left.y + right.y) / 2f
+            RectF(centerX - halfWidth, shoulderY - headHeight * 1.7f, centerX + halfWidth, shoulderY - headHeight * 0.7f)
         } else null
         val body = if (leftShoulder != null && rightShoulder != null && leftHip != null && rightHip != null) {
             val points = listOf(leftShoulder, rightShoulder, leftHip, rightHip).map { mapPoint(it.x, it.y) }
@@ -472,16 +516,12 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
     }
 
     override fun onFire() {
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastShotAt < SHOT_COOLDOWN_MS) return
-        lastShotAt = now
         val view = overlay ?: return
         if (!view.fireShot()) {
             playTone(ToneGenerator.TONE_PROP_NACK, 100)
             return
         }
         playShotSound()
-        playTone(ToneGenerator.TONE_PROP_BEEP2, 75)
         vibrate(28)
         view.shootAtCrosshair()
     }
@@ -529,12 +569,11 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
     }
 
     private fun playShotSound() {
-        runCatching {
-            shotSound?.let { player ->
-                if (player.isPlaying) player.seekTo(0)
-                player.start()
-            }
-        }.onFailure { android.util.Log.w(TAG, "Pistol audio could not be played.", it) }
+        val pool = shotSoundPool ?: return
+        val sampleId = loadedShotSoundId
+        if (sampleId == 0) return
+        runCatching { pool.play(sampleId, 1f, 1f, 1, 0, 1f) }
+            .onFailure { android.util.Log.w(TAG, "Pistol audio could not be played.", it) }
     }
 
     private fun vibrate(durationMs: Long) {
@@ -608,8 +647,10 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         zoomAnimator?.cancel()
         zoomAnimator = null
         boundCamera = null
-        cameraProvider?.unbindAll()
-        poseDetector?.close()
+        runCatching { cameraProvider?.unbindAll() }
+            .onFailure { android.util.Log.w(TAG, "Camera use cases could not be unbound cleanly.", it) }
+        runCatching { poseDetector?.close() }
+            .onFailure { android.util.Log.w(TAG, "Pose detector could not be closed cleanly.", it) }
         poseDetector = null
         cameraExecutor.shutdownNow()
         network?.close()
@@ -620,8 +661,10 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
         }
         sound?.release()
         sound = null
-        shotSound?.release()
-        shotSound = null
+        runCatching { shotSoundPool?.release() }
+            .onFailure { android.util.Log.w(TAG, "Pistol audio could not be released cleanly.", it) }
+        shotSoundPool = null
+        loadedShotSoundId = 0
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -641,7 +684,6 @@ class MainActivity : AppCompatActivity(), GameOverlayView.Listener {
     companion object {
         private const val TAG = "LightWars"
         private const val CAMERA_PERMISSION_REQUEST = 100
-        private const val SHOT_COOLDOWN_MS = 180L
         private const val MATCH_PARENT = LinearLayout.LayoutParams.MATCH_PARENT
         private const val WRAP_CONTENT = LinearLayout.LayoutParams.WRAP_CONTENT
     }

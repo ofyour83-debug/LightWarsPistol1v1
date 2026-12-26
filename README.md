@@ -4,7 +4,7 @@ Android landscape camera game with CameraX preview, on-device ML Kit pose detect
 
 ## Build
 
-The project uses Android Gradle Plugin 8.7.2, Gradle 8.9, JDK 17, and Android SDK 35:
+The lobby is shown before camera, pose detector, and gunshot audio initialization. Camera gameplay requests permission only when practice or a match starts. The project uses Android Gradle Plugin 8.7.2, Gradle 8.9, JDK 17, and Android SDK 35:
 
 ```sh
 gradle assembleDebug
